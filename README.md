@@ -1,33 +1,40 @@
-# Satoyama Field Notebook
+Tomonao Mizusawa
 
-生き物や環境の観察を、日時・場所・写真などの根拠とともに記録するフィールドノートです。端末に保存した記録はオフラインでも扱えます。通信が戻ったら、対象と権限を確認して同期できます。
+Independent developer and nature conservation volunteer based in Japan, with a professional background in IT infrastructure and cybersecurity.
 
-## 合成データで試す
+About me
 
-Node.js 22、pnpm 10.33.0、Docker を使います。専用のローカル環境で実行してください。
+I am interested in connecting technology with practical nature conservation, citizen science, and long-term biodiversity monitoring.
 
-```sh
-pnpm install --frozen-lockfile
-pnpm db:start
-pnpm exec supabase status
-cp .env.example .env.local
-pnpm dev
-```
+My development approach is informed by real-world field observations and local conservation activities. I focus on building practical, accessible, secure, and sustainable tools for people working with nature.
 
-`.env.local` に、このローカル Supabase の publishable key を設定します。ブラウザで http://localhost:3000 を開き、架空の場所と記録を作成してください。テスト用の DB や Storage には、実データや他環境の資格情報を入れないでください。
+Featured project
 
-## 機能とデータの責任
+Satoyama Field Notebook
 
-観察の記録、調査地・セッション、端末からの同期、原本保全と来歴の確認を支えるコードを含みます。メディア配送、プレビュー専用同期、端末原本の外部保全、サーバー上の整理などの段階導入機能は既定で無効です。有効化に必要な認可と保全条件は [機能と利用条件](docs/FEATURES.md) を参照してください。
+An offline-first, open-source field notebook for citizen science, biodiversity observations, and ecological monitoring.
 
-観察記録の利用者は、観察場所や個人が分かる情報を共有する前に、必要な権利と公開範囲を確認してください。記録の作成と科学的報告への採用は別の判断です。
+The project aims to help volunteers and local conservation communities record observations while preserving scientific integrity, data provenance, and user privacy.
 
-## ソースとライセンス
+- Offline-first field observations
+- Media preservation and secure data management
+- Privacy-aware access control
+- Automated testing and security-conscious development
+- MIT-licensed open-source software
 
-メンテナーが許諾権限を持つ自作部分には [MIT ライセンス](LICENSE) を適用します。第三者のコード・文書・素材と依存パッケージには、それぞれの利用条件が適用されます。[第三者の著作権表示と許諾条件](THIRD_PARTY_NOTICES.md) を確認してください。
+"Explore Satoyama Field Notebook" (https://github.com/mizusawatomonao-ctrl/satoyama-field-notebook-oss)
 
-初期の配布範囲は、ソース、設定、データベースのマイグレーション、テスト、文書、権利を確認した合成素材です。ビルド済みアプリ、依存バイナリ、実際の観察記録や運用資料は含みません。この範囲は今回の配布内容を説明するもので、MIT ライセンスによる許諾を制限しません。
+My interests
 
-開発中の機能があり、ソースの公開によって一般向けのホストサービスの提供や科学的な報告への採用を保証するものではありません。評価には合成データを使い、共同利用や一般公開の前に、認可、原本の保全、位置情報と個人情報の保護を確認してください。ビルドの再配布やブラウザへの配信の際は、実際の同梱物に応じて許諾条件、必要な通知、対応するソースの提供方法を確認してください。
+- Biodiversity and citizen science
+- Satoyama landscape conservation
+- Ecological monitoring
+- Cybersecurity and privacy
+- AI-assisted software engineering
+- Sustainable open-source development
 
-[開発と検証](CONTRIBUTING.md) · [脆弱性の報告](SECURITY.md)
+Development philosophy
+
+Technology should reduce the burden on people who care for nature, not create additional work for them.
+
+I believe in field-driven design, responsible data stewardship, rigorous testing, and the long-term sustainability of independently maintained software.
