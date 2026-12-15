@@ -1,0 +1,311 @@
+import { randomUUID } from "node:crypto";
+import { beforeEach, expect, test, vi } from "vitest";
+vi.mock("server-only", () => ({}));
+const mocks = vi.hoisted(() => ({ ui: vi.fn(), verify: vi.fn(), lease: vi.fn() }));
+vi.mock("./server", () => ({
+  createTestDeleteDb: () => ({
+    bundleUi: mocks.ui,
+    photoLease: mocks.lease,
+    bundleSteps: () => ({}),
+  }),
+  testDeleteDbConfig: () => ({}),
+  TestDeleteRejected: class extends Error {},
+}));
+vi.mock("../media/native-v2/identity", () => ({
+  createUploadIdentityVerifier: () => mocks.verify,
+}));
+vi.mock("./photo-storage", () => ({ createPhotoStorage: () => ({}) }));
+vi.mock("./photo-server", () => ({ reconcilePhoto: vi.fn() }));
+import { createOwnerObservationDeleteServer } from "./observation-server";
+import { cleanupStatusVersionHeader } from "./contract";
+import { TestDeleteRejected } from "./server";
+const identity = {
+  subject: randomUUID(),
+  anonymous: false,
+  expiresAt: "2099-01-01T00:00:00Z",
+  binding: "six-part-binding",
+  authSessionId: randomUUID(),
+};
+const target = { observationId: randomUUID(), requestId: randomUUID() };
+const manifest = {
+  kind: "t0_observation",
+  observation_id: target.observationId,
+  scope_id: randomUUID(),
+  media: [],
+};
+const summary = { observationId: target.observationId, name: "未採用の実地観察", observedAt: null };
+const done = { status: "done", checkedAt: "2026-11-19T00:00:00Z" };
+const request = new Request("http://localhost/api/test-delete", {
+  headers: { [cleanupStatusVersionHeader]: "1" },
+});
+const run = () =>
+  createOwnerObservationDeleteServer({
+    TEST_DELETE_UI_ENABLED: "true",
+    TEST_DELETE_NO_MEDIA_ENABLED: "true",
+    TEST_DELETE_OBSERVATION_ENABLED: "true",
+    TEST_DELETE_OWNER_OBSERVATION_ADMISSION_ENABLED: "true",
+    TEST_DELETE_DATABASE_URL: `postgresql://test:${randomUUID()}@localhost/test`,
+  });
+let registered = false;
+beforeEach(() => {
+  vi.resetAllMocks();
+  registered = false;
+  mocks.verify.mockResolvedValue(identity);
+  mocks.lease.mockResolvedValue(done);
+  mocks.ui.mockImplementation(async (_identity, action) => {
+    if (action === "inspect")
+      return registered
+        ? { job_id: "same-parent", requestId: target.requestId }
+        : { state: "not_found" };
+    if (action === "preview") return { manifest, summary };
+    if (action === "request") {
+      registered = true;
+      return { job_id: "same-parent" };
+    }
+    throw Error("unexpected");
+  });
+});
+test("positive unregistered response requires current owner and complete bundle validation", async () => {
+  expect(await run()(request, { action: "inspect", ...target })).toEqual({
+    status: "not_registered",
+  });
+  expect(mocks.ui.mock.calls.map((c) => c[1])).toEqual(["inspect", "preview"]);
+  expect(mocks.lease).not.toHaveBeenCalled();
+});
+test.each([new TestDeleteRejected(), new Error("network")])(
+  "refused or unknown target is never unregistered",
+  async (error) => {
+    mocks.ui.mockImplementation(async (_identity, action) => {
+      if (action === "inspect") return { state: "not_found" };
+      throw error;
+    });
+    expect(await run()(request, { action: "inspect", ...target })).toEqual({
+      status: "needs_check",
+    });
+    expect(mocks.lease).not.toHaveBeenCalled();
+  },
+);
+test("failed current identity revalidation still refuses the whole owner response", async () => {
+  mocks.ui
+    .mockResolvedValueOnce({ state: "not_found" })
+    .mockRejectedValueOnce(new TestDeleteRejected())
+    .mockRejectedValueOnce(Error("current identity revoked"));
+  await expect(run()(request, { action: "inspect", ...target })).rejects.toThrow("revoked");
+});
+test("lost admission COMMIT and repeated confirmation recover one parent", async () => {
+  const server = run();
+  const preview = await server(request, { action: "preview", ...target });
+  if (preview.status !== "preview") throw Error();
+  const normal = mocks.ui.getMockImplementation()!;
+  mocks.ui.mockImplementation(async (...args) => {
+    if (args[1] === "request") {
+      registered = true;
+      throw Error("lost commit");
+    }
+    return normal(...args);
+  });
+  const expected = { ...done, requestId: target.requestId };
+  expect(await server(request, { action: "confirm", token: preview.token })).toEqual(expected);
+  expect(await server(request, { action: "confirm", token: preview.token })).toEqual(expected);
+  expect(mocks.ui.mock.calls.filter((c) => c[1] === "request")).toHaveLength(1);
+  expect(mocks.ui.mock.calls.filter((c) => c[1] === "request")[0].slice(2, 4)).toEqual([
+    target.observationId,
+    target.requestId,
+  ]);
+});
+test("unconfirmed admission returns no request ID to the list", async () => {
+  const server = run();
+  const preview = await server(request, { action: "preview", ...target });
+  if (preview.status !== "preview") throw Error("expected preview");
+  mocks.ui
+    .mockResolvedValueOnce({ state: "not_found" })
+    .mockResolvedValueOnce({ manifest, summary })
+    .mockRejectedValueOnce(new Error("admission result unknown"))
+    .mockResolvedValueOnce({ state: "not_found" });
+  expect(await server(request, { action: "confirm", token: preview.token })).toEqual({
+    status: "needs_check",
+  });
+  expect(mocks.lease).not.toHaveBeenCalled();
+});
+test("late admission during preview recovers and never admits twice", async () => {
+  mocks.ui.mockResolvedValueOnce({ state: "not_found" }).mockImplementationOnce(async () => {
+    registered = true;
+    throw new TestDeleteRejected();
+  });
+  expect(await run()(request, { action: "preview", ...target })).toEqual({
+    ...done,
+    requestId: target.requestId,
+  });
+  expect(mocks.ui.mock.calls.some((c) => c[1] === "request")).toBe(false);
+});
+test("scope or dependency change invalidates confirmation before admission", async () => {
+  const server = run();
+  const preview = await server(request, { action: "preview", ...target });
+  if (preview.status !== "preview") throw Error();
+  const normal = mocks.ui.getMockImplementation()!;
+  mocks.ui.mockImplementation(async (...args) =>
+    args[1] === "preview"
+      ? { manifest: { ...manifest, media: ["changed"] }, summary }
+      : normal(...args),
+  );
+  expect(await server(request, { action: "confirm", token: preview.token })).toEqual({
+    status: "review_again",
+  });
+  expect(mocks.ui.mock.calls.some((c) => c[1] === "request")).toBe(false);
+});
+test("latest Auth failure cannot disclose the internally recovered result", async () => {
+  registered = true;
+  mocks.verify.mockResolvedValueOnce(identity).mockRejectedValueOnce(Error("revoked"));
+  await expect(run()(request, { action: "inspect", ...target })).rejects.toThrow("revoked");
+});
+test.each(["processing", "needs_check"] as const)(
+  "new admission returns the confirmed request ID on %s and reuses it from another installation",
+  async (status) => {
+    if (status === "processing") mocks.lease.mockResolvedValue(null);
+    else mocks.lease.mockRejectedValue(new Error("lease unavailable"));
+    const server = run();
+    const preview = await server(request, {
+      action: "preview",
+      ...target,
+      requestId: target.requestId.toUpperCase(),
+    });
+    if (preview.status !== "preview") throw Error("expected preview");
+    const expected = { status, requestId: target.requestId };
+    expect(await server(request, { action: "confirm", token: preview.token })).toEqual(expected);
+
+    const peer = { ...identity, binding: "other-installation", authSessionId: randomUUID() };
+    mocks.verify.mockResolvedValue(peer);
+    expect(
+      await server(request, { action: "inspect", ...target, requestId: randomUUID() }),
+    ).toEqual(expected);
+    expect(mocks.ui).toHaveBeenLastCalledWith(
+      peer,
+      "inspect",
+      target.observationId,
+      target.requestId,
+      { showHistory: true, protocolVersion: 2 },
+    );
+    expect(mocks.ui.mock.calls.filter((c) => c[1] === "request")).toHaveLength(1);
+  },
+);
+test.each([
+  { state: "not_found" },
+  { job_id: "different-parent", requestId: target.requestId },
+  { job_id: "same-parent", requestId: randomUUID() },
+])(
+  "an acknowledged admission does not expose a result without an exact final match",
+  async (known) => {
+    const server = run();
+    const preview = await server(request, { action: "preview", ...target });
+    if (preview.status !== "preview") throw Error("expected preview");
+    mocks.lease.mockResolvedValue(null);
+    mocks.ui
+      .mockResolvedValueOnce({ state: "not_found" })
+      .mockResolvedValueOnce({ manifest, summary })
+      .mockResolvedValueOnce({ job_id: "same-parent" })
+      .mockResolvedValueOnce(known);
+    await expect(server(request, { action: "confirm", token: preview.token })).rejects.toThrow(
+      "test_delete_current_job_unavailable",
+    );
+  },
+);
+test("observation confirmation is bound to the version, request and current registration revision", async () => {
+  let revision = "3";
+  const survey = randomUUID();
+  const normal = mocks.ui.getMockImplementation()!;
+  mocks.ui.mockImplementation(async (...args) =>
+    args[1] === "preview"
+      ? {
+          summary,
+          manifest: {
+            ...manifest,
+            scope_id: args[3],
+            survey_id: survey,
+            scope: {
+              scope_mode: "owner_observation",
+              account_revision: revision,
+              confirmation_version: 1,
+            },
+          },
+        }
+      : normal(...args),
+  );
+  const server = run();
+  const preview = await server(request, { action: "preview", ...target });
+  if (preview.status !== "preview") throw Error("expected preview");
+  expect(preview.confirmationVersion).toBe(1);
+  expect(preview.token).toMatch(/^v2\./);
+  expect(await server(request, { action: "confirm", token: preview.token })).toEqual({
+    status: "review_again",
+  });
+  const confirmation = {
+    action: "confirm" as const,
+    token: preview.token,
+    ...target,
+    confirmationVersion: 1 as const,
+    confirmed: true as const,
+  };
+  expect(await server(request, { ...confirmation, requestId: randomUUID() })).toEqual({
+    status: "review_again",
+  });
+  revision = "4";
+  expect(await server(request, confirmation)).toEqual({ status: "review_again" });
+  expect(mocks.ui.mock.calls.some((c) => c[1] === "request")).toBe(false);
+});
+test("the new screen preserves the legacy no-media reader without starting a new job", async () => {
+  mocks.ui.mockResolvedValueOnce({ status: "done" });
+  expect(await run()(request, { action: "inspect", ...target })).toEqual({ status: "done" });
+  expect(mocks.lease).not.toHaveBeenCalled();
+});
+
+test("durable completion survives a held sweep, with the final owner and parent checks", async () => {
+  const lastConfirmedAt = "2026-12-14T13:39:21Z";
+  const parent = { job_id: "same-parent", requestId: target.requestId };
+  mocks.ui.mockResolvedValueOnce(parent).mockResolvedValueOnce({
+    ...parent,
+    state: "done",
+    lastConfirmedAt,
+  });
+  mocks.lease.mockResolvedValueOnce({ status: "needs_check" });
+  expect(await run()(request, { action: "inspect", ...target })).toEqual({
+    status: "needs_check",
+    requestId: target.requestId,
+    lastConfirmedAt,
+  });
+  expect(mocks.verify).toHaveBeenCalledTimes(2);
+});
+
+test("clients with the old strict response schema keep their existing projection", async () => {
+  const oldClient = new Request(request.url);
+  const parent = { job_id: "same-parent", requestId: target.requestId };
+  mocks.ui.mockResolvedValueOnce(parent).mockResolvedValueOnce({
+    ...parent,
+    lastConfirmedAt: "2026-12-14T13:39:21Z",
+  });
+  expect(await run()(oldClient, { action: "inspect", ...target })).toEqual({
+    ...done,
+    requestId: target.requestId,
+  });
+});
+
+test("read-only recovery requires the exact request and neither revalidates preview nor starts a lease", async () => {
+  const lastConfirmedAt = "2026-12-14T13:39:21Z";
+  const parent = { job_id: "same-parent", requestId: target.requestId, lastConfirmedAt };
+  mocks.ui.mockResolvedValue(parent);
+  const server = run();
+  expect(await server(request, { action: "inspect", ...target, statusOnly: true })).toEqual({
+    status: "needs_check",
+    requestId: target.requestId,
+    lastConfirmedAt,
+  });
+  expect(
+    await server(request, {
+      action: "inspect",
+      ...target,
+      requestId: randomUUID(),
+      statusOnly: true,
+    }),
+  ).toEqual({ status: "unavailable" });
+  expect(mocks.ui.mock.calls.map((call) => call[1])).toEqual(["inspect", "inspect"]);
+  expect(mocks.lease).not.toHaveBeenCalled();
+});

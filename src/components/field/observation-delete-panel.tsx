@@ -1,0 +1,318 @@
+"use client";
+
+import Link from "next/link";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useActiveNamespace } from "@/components/installation/active-namespace-provider";
+import { Card, buttonClass, secondaryButtonClass } from "@/components/ui";
+import { bindingKey, installationRuntime } from "@/lib/installation/runtime";
+import type { ActiveNamespace } from "@/lib/queue/db";
+import {
+  confirmObservationDelete,
+  observationDeleteCall,
+  readObservationReceipts,
+  type DeleteReceipt,
+} from "@/lib/test-delete/browser";
+import type { DeleteOutput } from "@/lib/test-delete/contract";
+import { formatInstant } from "@/lib/time/zoned";
+
+type Target = { observationId: string; surveyId: string; timeZone: string };
+type Preview = Extract<DeleteOutput, { status: "preview" }>;
+type State =
+  | { kind: "ready"; message?: string }
+  | { kind: "preview"; value: Preview; receipt: DeleteReceipt }
+  | {
+      kind: "pending";
+      receipt: DeleteReceipt;
+      message: string;
+      identityUnknown?: boolean;
+      lastConfirmedAt?: string;
+    }
+  | { kind: "done"; checkedAt?: string };
+
+export function ObservationDeletePanel(props: Target) {
+  const { namespace } = useActiveNamespace();
+  const generation = useSyncExternalStore(
+    (notify) => installationRuntime.subscribe(notify),
+    () => {
+      const token = namespace && installationRuntime.capture(namespace);
+      return token ? `${bindingKey(token.namespace)}:${token.generation}` : "";
+    },
+    () => "",
+  );
+  if (namespace?.auth_kind !== "permanent" || !generation) return null;
+  return (
+    <DeletePanel key={`${props.observationId}:${generation}`} namespace={namespace} {...props} />
+  );
+}
+
+function DeletePanel({
+  namespace,
+  observationId,
+  surveyId,
+  timeZone,
+}: Target & { namespace: ActiveNamespace }) {
+  const [state, setState] = useState<State>({ kind: "ready" });
+  const [busy, setBusy] = useState(false);
+  const [candidate, setCandidate] = useState<boolean | null>(null);
+  const [candidateBusy, setCandidateBusy] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
+  const inFlight = useRef<AbortController | null>(null);
+  const candidateCall = useRef<AbortController | null>(null);
+  const confirmation = useRef<HTMLDivElement>(null);
+  const receiptToReuse = useRef<DeleteReceipt | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const token = installationRuntime.capture(namespace);
+    const current = () =>
+      token && installationRuntime.isCurrent(token) && !controller.signal.aborted;
+    void observationDeleteCall(namespace, controller.signal, { action: "candidate", observationId })
+      .then((result) => {
+        if (current() && result.status === "candidate") setCandidate(result.marked);
+      })
+      .catch(() => {});
+    return () => {
+      controller.abort();
+      inFlight.current?.abort();
+      candidateCall.current?.abort();
+    };
+  }, [namespace, observationId]);
+  useEffect(() => {
+    if (state.kind === "preview") confirmation.current?.focus();
+  }, [state.kind]);
+
+  function showStatus(result: DeleteOutput, receipt: DeleteReceipt) {
+    if (result.status === "done") {
+      setState({ kind: "done", checkedAt: result.checkedAt });
+    } else if (result.status === "unavailable") {
+      setCandidate(null);
+      setState({
+        kind: "pending",
+        receipt,
+        identityUnknown: true,
+        message: "本人の確認が必要です。ログインと通信状態を確認してください。",
+      });
+    } else if (result.status === "not_registered" || result.status === "review_again") {
+      receiptToReuse.current = receipt;
+      setState({ kind: "ready", message: "内容をもう一度確認してから削除できます。" });
+    } else {
+      setState({
+        kind: "pending",
+        receipt:
+          "requestId" in result && result.requestId
+            ? { ...receipt, requestId: result.requestId }
+            : receipt,
+        lastConfirmedAt: "lastConfirmedAt" in result ? result.lastConfirmedAt : undefined,
+        message:
+          result.status === "processing"
+            ? "削除を処理中です。依頼の状態を照合できます。"
+            : result.status === "attachments_done"
+              ? "添付の整理が完了しました。観察本文を確認しています。"
+              : "削除結果の確認が必要です。同じ依頼の状態を照合してください。",
+      });
+    }
+  }
+
+  async function markCandidate() {
+    const token = installationRuntime.capture(namespace);
+    if (!token || candidate === null || candidateCall.current) return;
+    const controller = new AbortController();
+    candidateCall.current = controller;
+    const current = () => !controller.signal.aborted && installationRuntime.isCurrent(token);
+    setCandidateBusy(true);
+    try {
+      const result = await observationDeleteCall(namespace, controller.signal, {
+        action: "candidate",
+        observationId,
+        marked: !candidate,
+      });
+      if (current()) setCandidate(result.status === "candidate" ? result.marked : null);
+    } catch {
+      if (current()) setCandidate(null);
+    } finally {
+      candidateCall.current = null;
+      if (current()) setCandidateBusy(false);
+    }
+  }
+
+  async function act() {
+    const token = installationRuntime.capture(namespace);
+    if (!token || inFlight.current || state.kind === "done") return;
+    const controller = new AbortController();
+    inFlight.current = controller;
+    const signal = controller.signal;
+    const current = () => !signal.aborted && installationRuntime.isCurrent(token);
+    setBusy(true);
+    let submitted = state.kind === "preview" || state.kind === "pending" ? state.receipt : null;
+    try {
+      if (state.kind === "preview") {
+        if (!confirmed) return;
+        const result = await confirmObservationDelete(namespace, signal, {
+          ...state.receipt,
+          token: state.value.token,
+          confirmationVersion: state.value.confirmationVersion,
+        });
+        if (current()) showStatus(result, state.receipt);
+        return;
+      }
+      const stored = readObservationReceipts(namespace).find(
+        (r) => r.observationId === observationId,
+      );
+      // Another tab can submit between this tab's preview and confirmation.
+      submitted = stored ?? submitted;
+      if (submitted) {
+        const result = await observationDeleteCall(namespace, signal, {
+          action: "inspect",
+          ...submitted,
+        });
+        if (!current()) return;
+        if (result.status !== "not_registered" || state.kind === "pending") {
+          showStatus(result, submitted);
+          return;
+        }
+      }
+      const receipt = submitted ??
+        receiptToReuse.current ?? {
+          observationId,
+          requestId: crypto.randomUUID(),
+        };
+      const result = await observationDeleteCall(namespace, signal, {
+        action: "preview",
+        ...receipt,
+      });
+      if (!current()) return;
+      if (
+        result.status === "preview" &&
+        result.summary.observationId === observationId &&
+        result.summary.attachments
+      ) {
+        receiptToReuse.current = receipt;
+        setConfirmed(false);
+        setState({ kind: "preview", receipt, value: result });
+      } else if (("requestId" in result && result.requestId) || result.status === "unavailable") {
+        showStatus(result, receipt);
+      } else {
+        setState({ kind: "ready", message: "この観察を削除できるか確認できませんでした。" });
+      }
+    } catch {
+      if (!current()) return;
+      if (submitted) showStatus({ status: "unavailable" }, submitted);
+      else setState({ kind: "ready", message: "削除内容の取得に失敗しました。" });
+    } finally {
+      inFlight.current = null;
+      if (current()) setBusy(false);
+    }
+  }
+
+  const summary = state.kind === "preview" ? state.value.summary : null;
+  const attachments = summary?.attachments;
+  return (
+    <Card title="観察を整理">
+      <div className="space-y-3">
+        {state.kind === "ready" ? (
+          <div className="space-y-2">
+            {candidate === null ? (
+              <p>整理候補の状態を確認できません。</p>
+            ) : (
+              <button
+                type="button"
+                disabled={candidateBusy || busy}
+                className={secondaryButtonClass}
+                onClick={() => void markCandidate()}
+              >
+                {candidate ? "整理候補から外す" : "整理候補にする"}
+              </button>
+            )}
+            {candidate ? (
+              <p role="status">整理候補に指定済みです。解除しても受付済みの削除依頼は続きます。</p>
+            ) : null}
+            <Link href="/my/test-records" className="block text-accent underline">
+              観察の整理一覧を開く
+            </Link>
+          </div>
+        ) : null}
+        <p role="status" aria-live="polite">
+          {busy
+            ? "削除の状態を確認しています。"
+            : state.kind === "done"
+              ? `削除が完了しました。${state.checkedAt ? ` 最終確認 ${formatInstant(state.checkedAt, timeZone)}` : ""}`
+              : state.kind !== "preview"
+                ? state.message
+                : "この観察の削除範囲を確認してください。"}
+        </p>
+        {state.kind === "pending" && state.lastConfirmedAt ? (
+          <p>前回の照合で完了を確認済み（{formatInstant(state.lastConfirmedAt, timeZone)}）</p>
+        ) : null}
+        {summary ? (
+          <div
+            ref={confirmation}
+            tabIndex={-1}
+            aria-label="観察一式の削除内容を確認"
+            role="region"
+            className="space-y-3 rounded border p-4"
+          >
+            <p className="break-words font-semibold">
+              {summary.name} ・{" "}
+              {summary.observedAt ? formatInstant(summary.observedAt, timeZone) : "日時未入力"}
+            </p>
+            {summary.notes ? (
+              <p className="whitespace-pre-wrap break-words">{summary.notes}</p>
+            ) : null}
+            {attachments ? (
+              <p>
+                専有の写真 {attachments.photos}件・動画 {attachments.videos}
+                件と、縮小画像・動画代表画像 （最大{attachments.derivatives}件）を削除します。
+              </p>
+            ) : null}
+            <p>観察本文と関連する本人の修正履歴も削除します。元に戻せません。</p>
+            <p>端末Vault、写真アプリ、外部に保管した原本は残ります。</p>
+            <label className="block">
+              <input
+                type="checkbox"
+                checked={confirmed}
+                onChange={(event) => setConfirmed(event.target.checked)}
+              />{" "}
+              この観察は科学的に採用されておらず、共有や報告などの外部利用もありません。
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                className={buttonClass}
+                disabled={busy || !confirmed}
+                onClick={() => void act()}
+              >
+                確認した内容で削除する
+              </button>
+              <button
+                type="button"
+                className={secondaryButtonClass}
+                disabled={busy}
+                onClick={() => setState({ kind: "ready" })}
+              >
+                キャンセル
+              </button>
+            </div>
+          </div>
+        ) : state.kind === "done" ? (
+          <Link href={`/surveys/${surveyId}`} prefetch={false} className={secondaryButtonClass}>
+            調査一覧に戻る
+          </Link>
+        ) : (
+          <button
+            type="button"
+            className={secondaryButtonClass}
+            disabled={busy}
+            onClick={() => void act()}
+          >
+            {state.kind === "pending" ? "削除の状態を照合" : "この観察を削除"}
+          </button>
+        )}
+        {state.kind === "pending" && !state.identityUnknown ? (
+          <Link href="/my/test-records" className="block text-accent underline">
+            削除依頼の履歴を開く
+          </Link>
+        ) : null}
+      </div>
+    </Card>
+  );
+}

@@ -1,0 +1,210 @@
+import { readFile } from "node:fs/promises";
+import { Client } from "pg";
+import setupRls from "../rls/global-setup";
+import { DATABASE_URL, RLS_TEST_MODE } from "../rls/config";
+
+export default async function setup() {
+  if (!/^(localhost|127\.0\.0\.1)$/.test(new URL(DATABASE_URL).hostname))
+    throw new Error("test-delete tests require a disposable loopback database");
+  let db = new Client({ connectionString: DATABASE_URL });
+  await db.connect();
+  const empty = !(await db.query("select to_regclass('public.observations') t")).rows[0].t;
+  await db.end();
+  if (empty) {
+    if (RLS_TEST_MODE !== "shim") throw new Error("Reset the disposable stack first");
+    await setupRls();
+  }
+  db = new Client({ connectionString: DATABASE_URL });
+  await db.connect();
+  try {
+    const hasRetirement = !!(await db.query("select to_regclass('private.original_retirements') t"))
+      .rows[0].t;
+    // CI deliberately stages historical RLS -> G0/G1 -> M-R1 -> M6-D.
+    // Bring that disposable DB to the current M6/M7 baseline before PR1,
+    // including removal of 0040's retired fixed real-Survey cohort CHECK.
+    // Fresh latest-migration local stacks already have these objects.
+    if (!(await db.query("select to_regclass('private.m6_selected_seal_receipts') t")).rows[0].t) {
+      for (const file of [
+        "20261027002550_m6_d1_private_approval_preflight.sql",
+        "20261027005036_m6_d_atomic_approval_writer.sql",
+        "20261027035631_m6_m7_selected_survey_cutover.sql",
+        "20261028163551_m_r0_v02_derivative_evidence.sql",
+        "20261031110724_op1_dedicated_reader.sql",
+      ])
+        await db.query(await readFile(`supabase/migrations/${file}`, "utf8"));
+    }
+    if (!(await db.query("select to_regclass('private.test_delete_jobs') t")).rows[0].t)
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261113060524_test_delete_no_media_engine.sql",
+          "utf8",
+        ),
+      );
+    if (
+      !(
+        await db.query(
+          "select to_regprocedure('private.test_delete_ui(uuid,timestamptz,jsonb,uuid,text,uuid,uuid,jsonb)') t",
+        )
+      ).rows[0].t
+    )
+      await db.query(
+        await readFile("supabase/migrations/20261113095153_test_delete_owner_ui.sql", "utf8"),
+      );
+    if (
+      !(
+        await db.query(
+          "select to_regprocedure('private.test_delete_ui_scope(uuid,uuid,uuid,uuid)') t",
+        )
+      ).rows[0].t
+    )
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261113151043_test_delete_self_scope_pagination.sql",
+          "utf8",
+        ),
+      );
+    if (
+      !(
+        await db.query(
+          "select to_regprocedure('private.native_v2_thumbnail_source(uuid,timestamptz,jsonb,uuid,uuid)') t",
+        )
+      ).rows[0].t
+    )
+      await db.query(
+        await readFile("supabase/migrations/20261116144731_native_v2_list_thumbnail.sql", "utf8"),
+      );
+    if (
+      !(
+        await db.query(
+          "select to_regprocedure('private.test_delete_photo_target(uuid,timestamptz,jsonb,uuid,uuid)') t",
+        )
+      ).rows[0].t
+    )
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261117015500_owner_trial_photo_delete_target.sql",
+          "utf8",
+        ),
+      );
+    if (
+      !(
+        await db.query(
+          "select to_regprocedure('private.test_delete_photo_internal(uuid,text,jsonb)') t",
+        )
+      ).rows[0].t
+    )
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261117031544_owner_trial_photo_delete_engine.sql",
+          "utf8",
+        ),
+      );
+    // CI stages older schemas. Exercise the later video/poster replacement too:
+    // photo source and registration must retain the common M4 target fence.
+    await db.query(
+      await readFile("supabase/migrations/20261117092013_native_v2_video_posters.sql", "utf8"),
+    );
+    if (
+      !(
+        await db.query("select to_regprocedure('private.test_delete_bundle_internal(uuid,text)') t")
+      ).rows[0].t
+    )
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261119141523_owner_trial_observation_delete.sql",
+          "utf8",
+        ),
+      );
+    if (
+      !(
+        await db.query(
+          "select to_regprocedure('private.confirm_owner_observation_list(uuid,timestamptz,jsonb,uuid,uuid,jsonb,jsonb,boolean)') t",
+        )
+      ).rows[0].t
+    )
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261121221020_owner_observation_list_resume.sql",
+          "utf8",
+        ),
+      );
+    if (!hasRetirement)
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261122120000_owner_observation_media_confirmation.sql",
+          "utf8",
+        ),
+      );
+    if (!(await db.query("select to_regclass('private.owner_preview_receipts') t")).rows[0].t) {
+      await db.query(
+        await readFile("supabase/migrations/20261124130846_v2_owner_preview_sync.sql", "utf8"),
+      );
+    }
+    if (!hasRetirement)
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261201035410_restore_migrated_owner_media.sql",
+          "utf8",
+        ),
+      );
+    if (
+      !(
+        await db.query(
+          "select to_regprocedure('private.owner_original_custody_inventory(uuid,timestamptz,jsonb,uuid,uuid,uuid)') t",
+        )
+      ).rows[0].t
+    ) {
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261201064250_owner_original_custody_inventory.sql",
+          "utf8",
+        ),
+      );
+    }
+    if (!hasRetirement)
+      await db.query(
+        await readFile("supabase/migrations/20261208003508_owner_original_retirement.sql", "utf8"),
+      );
+    await db.query(
+      await readFile(
+        "supabase/migrations/20261212161851_owner_preview_storage_readback.sql",
+        "utf8",
+      ),
+    );
+    if (!(await db.query("select to_regclass('private.test_delete_owner_accounts') t")).rows[0].t)
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261214035639_t0_ux1_owner_observation_cleanup.sql",
+          "utf8",
+        ),
+      );
+    if (
+      !(
+        await db.query(
+          "select to_regprocedure('private.test_delete_bundle_ui_fixed(uuid,timestamptz,jsonb,uuid,text,uuid,uuid,jsonb)') t",
+        )
+      ).rows[0].t
+    )
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261214135702_t0_observation_cleanup_history.sql",
+          "utf8",
+        ),
+      );
+    if (
+      !(
+        await db.query(
+          "select to_regprocedure('private.test_delete_closed_observation_target(uuid,uuid,uuid,uuid,boolean)') t",
+        )
+      ).rows[0].t
+    )
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261214151613_t0_native_closed_observation.sql",
+          "utf8",
+        ),
+      );
+  } finally {
+    await db.end();
+  }
+}

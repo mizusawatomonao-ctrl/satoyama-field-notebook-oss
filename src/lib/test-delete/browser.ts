@@ -1,0 +1,259 @@
+"use client";
+import { z } from "zod";
+import { bindingKey } from "../installation/runtime";
+import type { ActiveNamespace } from "../queue/db";
+import { withNativeMediaContext, type NativeMediaContext } from "../media/native-v2/browser";
+import { syncedDerivativeCache } from "../media/synced-derivative-cache";
+import {
+  cleanupStatusVersionHeader,
+  deleteOutput,
+  type ObservationDeleteInput,
+  type DeleteOutput,
+  type DeleteJob,
+} from "./contract";
+
+const receipt = z.object({ observationId: z.uuid(), requestId: z.uuid() }).strict();
+export type DeleteReceipt = z.infer<typeof receipt>;
+export function receiptKey(namespace: ActiveNamespace, bundle = false) {
+  return `satoyama.test-delete.${bundle ? "observations" : "requests"}.v1:${bindingKey(namespace)}`;
+}
+export function readReceipts(namespace: ActiveNamespace, bundle = false): DeleteReceipt[] {
+  const stored = localStorage.getItem(receiptKey(namespace, bundle));
+  return stored === null ? [] : z.array(receipt).max(500).parse(JSON.parse(stored));
+}
+function remember(namespace: ActiveNamespace, value: DeleteReceipt, bundle = false) {
+  const previous = readReceipts(namespace, bundle);
+  if (
+    previous.some((r) => r.requestId === value.requestId && r.observationId !== value.observationId)
+  )
+    throw new Error("request_target_mismatch");
+  const existing = previous.find((r) => r.observationId === value.observationId);
+  if (existing && existing.requestId !== value.requestId) throw new Error("existing_request");
+  if (!existing) {
+    if (previous.length >= 500) throw new Error("request_storage_full");
+    localStorage.setItem(receiptKey(namespace, bundle), JSON.stringify([...previous, value]));
+    if (!readReceipts(namespace, bundle).some((r) => r.requestId === value.requestId))
+      throw new Error("request_not_saved");
+  }
+}
+async function call(
+  context: NativeMediaContext,
+  input: ObservationDeleteInput,
+  bundle = false,
+): Promise<DeleteOutput> {
+  const headers = await context.headers();
+  const response = await fetch("/api/test-delete", {
+    method: "POST",
+    cache: "no-store",
+    redirect: "error",
+    headers: {
+      ...headers,
+      "Content-Type": "application/json",
+      ...(bundle && { [cleanupStatusVersionHeader]: "1" }),
+    },
+    body: JSON.stringify(bundle ? { ...input, action: `observation_${input.action}` } : input),
+    signal: AbortSignal.any([context.signal, AbortSignal.timeout(45_000)]),
+  });
+  context.assertCurrent();
+  if (!response.ok) throw new Error("test_delete_unavailable");
+  const value = deleteOutput.parse(await response.json());
+  context.assertCurrent();
+  return value;
+}
+export function ownerDeleteCall(
+  namespace: ActiveNamespace,
+  signal: AbortSignal,
+  input: ObservationDeleteInput,
+  bundle = false,
+) {
+  return withNativeMediaContext(namespace, signal, async (context) => {
+    const result = await call(context, input, bundle);
+    if (bundle && input.action === "inspect" && result.status === "not_registered")
+      await syncedDerivativeCache.fenceObservation(namespace, input.observationId, false);
+    return result;
+  });
+}
+/** Shared installation lock surrounds the per-target cross-tab lock. Persist
+ * BEFORE sending. Later receipt use inspects/reconciles only its admitted job;
+ * positive non-admission allows explicit confirmation with the same bundle ID. */
+export async function confirmOwnerDelete(
+  namespace: ActiveNamespace,
+  signal: AbortSignal,
+  target: DeleteReceipt & { token: string; confirmationVersion?: 1 },
+  bundle = false,
+): Promise<DeleteOutput> {
+  return withNativeMediaContext(namespace, signal, (context) =>
+    navigator.locks.request(
+      `satoyama-test-delete:${bindingKey(namespace)}:${target.observationId}`,
+      async () => {
+        context.assertCurrent();
+        const previous = readReceipts(namespace, bundle).find(
+          (r) => r.observationId === target.observationId,
+        );
+        if (previous) {
+          const known = await call(context, { action: "inspect", ...previous }, bundle);
+          if (
+            !bundle ||
+            known.status !== "not_registered" ||
+            previous.requestId !== target.requestId
+          )
+            return known;
+        }
+        const registryLock = `satoyama-test-delete-receipts:${bindingKey(namespace)}`;
+        // Different target locks may run concurrently in separate renderers.
+        // Serialize the shared receipt array's read/modify/write as well.
+        await navigator.locks.request(registryLock, () => {
+          context.assertCurrent();
+          remember(
+            namespace,
+            { observationId: target.observationId, requestId: target.requestId },
+            bundle,
+          );
+        });
+        let result: DeleteOutput;
+        try {
+          if (bundle)
+            await syncedDerivativeCache.fenceObservation(namespace, target.observationId, true);
+          result = await call(
+            context,
+            target.confirmationVersion
+              ? {
+                  action: "confirm",
+                  token: target.token,
+                  observationId: target.observationId,
+                  requestId: target.requestId,
+                  confirmationVersion: target.confirmationVersion,
+                  confirmed: true,
+                }
+              : { action: "confirm", token: target.token },
+            bundle,
+          );
+        } catch {
+          return { status: bundle ? "unavailable" : "needs_check" };
+        }
+        if (bundle && (result.status === "review_again" || result.status === "not_registered"))
+          await syncedDerivativeCache.fenceObservation(namespace, target.observationId, false);
+        if (result.status === "review_again" && !bundle) {
+          await navigator.locks.request(registryLock, () => {
+            context.assertCurrent();
+            const remaining = readReceipts(namespace).filter(
+              (r) => r.requestId !== target.requestId || r.observationId !== target.observationId,
+            );
+            localStorage.setItem(receiptKey(namespace), JSON.stringify(remaining));
+          });
+        }
+        return result;
+      },
+    ),
+  );
+}
+export async function inspectReceipts(
+  namespace: ActiveNamespace,
+  signal: AbortSignal,
+  serverJobs: DeleteJob[],
+  includeLocal = true,
+  bundle = false,
+  onJob?: (job: DeleteJob) => void,
+) {
+  // Never render a durable receipt as success. Current Auth/binding/Session must
+  // obtain the status from the limited server reader on every load.
+  const receipts = new Map<string, DeleteReceipt>();
+  const listedObservations = new Set<string>();
+  for (const job of serverJobs)
+    receipts.set(job.requestId, { observationId: job.observationId, requestId: job.requestId });
+  for (const job of serverJobs) listedObservations.add(job.observationId);
+  if (includeLocal) {
+    try {
+      for (const r of readReceipts(namespace, bundle)) {
+        if (!listedObservations.has(r.observationId) && !receipts.has(r.requestId))
+          receipts.set(r.requestId, r);
+      }
+    } catch {
+      // Local reconciliation hints are optional. Confirmation still refuses an
+      // unreadable registry, since it cannot rule out a prior submission.
+    }
+  }
+  const listed = new Map(serverJobs.map((job) => [job.requestId, job]));
+  const jobs = new Map<string, DeleteJob>();
+  for (const value of receipts.values()) {
+    const indexEntry = listed.get(value.requestId);
+    const result = await ownerDeleteCall(
+      namespace,
+      signal,
+      { action: "inspect", ...value },
+      bundle,
+    ).catch(async (error: unknown) => {
+      // If the long request loses its response, keep only history whose exact
+      // request can still be read by the current owner. This read has no executor.
+      if (!bundle || !indexEntry || signal.aborted) throw error;
+      return ownerDeleteCall(
+        namespace,
+        signal,
+        { action: "inspect", ...value, statusOnly: true },
+        true,
+      );
+    });
+    if (result.status === "unavailable") {
+      if (!bundle || indexEntry) throw new Error("test_delete_unavailable");
+      // A local-only receipt can name a refused target. Independently
+      // revalidate the current owner before retaining the authorized list.
+      const currentList = await ownerDeleteCall(
+        namespace,
+        signal,
+        { action: "list", stream: "jobs" },
+        true,
+      );
+      if (currentList.status !== "listed") throw new Error("test_delete_unavailable");
+      continue;
+    }
+    const persisted = "requestId" in result ? result.requestId : undefined;
+    if (indexEntry && persisted && persisted !== value.requestId)
+      throw new Error("request_target_mismatch");
+    if (
+      result.status === "not_registered" ||
+      (bundle && !indexEntry && !persisted) ||
+      (!bundle && !indexEntry && !["done", "processing"].includes(result.status))
+    )
+      continue;
+    const job: DeleteJob = {
+      ...value,
+      ...(persisted && { requestId: persisted }),
+      status:
+        result.status === "done" ||
+        result.status === "processing" ||
+        result.status === "attachments_done"
+          ? result.status
+          : "needs_check",
+      ...("checkedAt" in result && result.checkedAt ? { checkedAt: result.checkedAt } : {}),
+      ...("lastConfirmedAt" in result && result.lastConfirmedAt
+        ? { lastConfirmedAt: result.lastConfirmedAt }
+        : {}),
+    };
+    const previous = jobs.get(job.requestId);
+    if (previous && previous.observationId !== job.observationId)
+      throw new Error("request_target_mismatch");
+    jobs.set(job.requestId, job);
+    onJob?.(job);
+  }
+  return [...jobs.values()];
+}
+
+export const observationDeleteCall = (
+  namespace: ActiveNamespace,
+  signal: AbortSignal,
+  input: ObservationDeleteInput,
+) => ownerDeleteCall(namespace, signal, input, true);
+export const confirmObservationDelete = (
+  namespace: ActiveNamespace,
+  signal: AbortSignal,
+  target: DeleteReceipt & { token: string; confirmationVersion?: 1 },
+) => confirmOwnerDelete(namespace, signal, target, true);
+export const readObservationReceipts = (namespace: ActiveNamespace) =>
+  readReceipts(namespace, true);
+export const inspectObservationReceipts = (
+  namespace: ActiveNamespace,
+  signal: AbortSignal,
+  jobs: DeleteJob[],
+  includeLocal = true,
+  onJob?: (job: DeleteJob) => void,
+) => inspectReceipts(namespace, signal, jobs, includeLocal, true, onJob);

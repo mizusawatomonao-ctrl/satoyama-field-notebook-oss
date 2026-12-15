@@ -1,0 +1,365 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Cancel superseded PR/branch runs. Each main push needs its own gate.
+  group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Non-secret placeholders so next.config / typegen / build can load.
+  NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
+  NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ci-placeholder-not-a-secret
+
+jobs:
+  classify-changes:
+    name: Classify changes
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      diff_base: ${{ steps.classify.outputs.diff_base }}
+      diff_head: ${{ steps.classify.outputs.diff_head }}
+      draft_staged: ${{ steps.classify.outputs.draft_staged }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - id: classify
+        name: Classify CI path
+        run: node tools/ci-classify-changes.mjs
+
+  docs-check:
+    name: Docs check
+    needs: classify-changes
+    if: needs.classify-changes.outputs.docs_only == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ needs.classify-changes.outputs.diff_head }}
+      - name: Check whitespace errors
+        env:
+          BASE_SHA: ${{ needs.classify-changes.outputs.diff_base }}
+          HEAD_SHA: ${{ needs.classify-changes.outputs.diff_head }}
+        run: git diff --no-ext-diff --no-textconv --check "$BASE_SHA" "$HEAD_SHA" --
+
+  checks:
+    name: lint / typecheck / unit / build
+    needs: classify-changes
+    if: needs.classify-changes.outputs.docs_only != 'true' && needs.classify-changes.outputs.draft_staged != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile
+      - run: node --test tools/ci-classify-changes.test.mjs
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm format:check
+      - run: pnpm test:unit
+
+  rls-supabase:
+    name: RLS tests (local Supabase stack)
+    needs: classify-changes
+    if: needs.classify-changes.outputs.docs_only != 'true' && needs.classify-changes.outputs.draft_staged != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile
+      - name: Start local Supabase (applies supabase/migrations)
+        run: pnpm exec supabase start
+      - name: Historical v1 contract before the G0 migration (disposable stack only)
+        run: pnpm exec supabase db reset --local --version 0042 --no-seed
+      - name: Two-user RLS tests
+        run: pnpm test:rls
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
+          # M4 fixture role switching only, in this job's disposable local stack.
+          # Preserve postgres as the caller for existing owner-sensitive fixtures.
+          RLS_M4_DATABASE_URL: postgresql://supabase_admin:postgres@127.0.0.1:54322/postgres
+          RLS_TEST_MODE: supabase
+      - name: Storage/TUS integration tests (27 MB MP4, cross-user isolation)
+        run: |
+          status="$(pnpm exec supabase status -o env)"
+          eval "$status"
+          case "$API_URL" in
+            http://127.0.0.1:54321|http://localhost:54321) ;;
+            *) echo "Unexpected local Supabase endpoint"; exit 1 ;;
+          esac
+          export SUPABASE_URL="$API_URL"
+          export SUPABASE_ANON_KEY="${ANON_KEY:-$PUBLISHABLE_KEY}"
+          # Synthetic server-only M4-B fixtures, isolated local stack only.
+          export SUPABASE_SERVICE_ROLE_KEY="$SERVICE_ROLE_KEY"
+          export RLS_M4_DATABASE_URL="postgresql://supabase_admin:postgres@127.0.0.1:54322/postgres"
+          pnpm test:stack
+      - name: Build app against the local stack (E2E quality gate)
+        # This is the required production build for the full CI path.
+        # Build once with the public values used by the browser tests.
+        run: |
+          status="$(pnpm exec supabase status -o env)"
+          eval "$status"
+          case "$API_URL" in
+            http://127.0.0.1:54321|http://localhost:54321) ;;
+            *) echo "Unexpected local Supabase endpoint"; exit 1 ;;
+          esac
+          export NEXT_PUBLIC_SUPABASE_URL="$API_URL"
+          export NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY="${ANON_KEY:-$PUBLISHABLE_KEY}"
+          pnpm build
+      - name: Apply G0 and require current DB denials, v2 Media and real Auth API
+        run: |
+          status="$(pnpm exec supabase status -o env)"
+          eval "$status"
+          case "$API_URL" in
+            http://127.0.0.1:54321|http://localhost:54321) ;;
+            *) echo "Unexpected local Supabase endpoint"; exit 1 ;;
+          esac
+          export SUPABASE_URL="$API_URL"
+          export SUPABASE_ANON_KEY="${ANON_KEY:-$PUBLISHABLE_KEY}"
+          export SUPABASE_SERVICE_ROLE_KEY="$SERVICE_ROLE_KEY"
+          export RLS_M4_DATABASE_URL="postgresql://supabase_admin:postgres@127.0.0.1:54322/postgres"
+          pnpm exec vitest run --project g0
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
+          RLS_TEST_MODE: supabase
+      - name: Apply G1 once after G0; require real Storage embargo and M4/R3 regressions
+        run: |
+          status="$(pnpm exec supabase status -o env)"
+          eval "$status"
+          case "$API_URL" in
+            http://127.0.0.1:54321|http://localhost:54321) ;;
+            *) echo "Unexpected local Supabase endpoint"; exit 1 ;;
+          esac
+          export SUPABASE_URL="$API_URL"
+          export SUPABASE_ANON_KEY="${ANON_KEY:-$PUBLISHABLE_KEY}"
+          export SUPABASE_SERVICE_ROLE_KEY="$SERVICE_ROLE_KEY"
+          export RLS_M4_DATABASE_URL="postgresql://supabase_admin:postgres@127.0.0.1:54322/postgres"
+          pnpm exec vitest run --project g1 --reporter=default --silent=false
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
+          RLS_TEST_MODE: supabase
+          RLS_CONTRACT_PHASE: after-g1
+      - name: Apply inactive M-R1 ledger; preserve G0/G1 and require v2 Media regressions
+        run: |
+          status="$(pnpm exec supabase status -o env)"
+          eval "$status"
+          case "$API_URL" in
+            http://127.0.0.1:54321|http://localhost:54321) ;;
+            *) echo "Unexpected local Supabase endpoint"; exit 1 ;;
+          esac
+          export SUPABASE_URL="$API_URL"
+          export SUPABASE_ANON_KEY="${ANON_KEY:-$PUBLISHABLE_KEY}"
+          export SUPABASE_SERVICE_ROLE_KEY="$SERVICE_ROLE_KEY"
+          export RLS_M4_DATABASE_URL="postgresql://supabase_admin:postgres@127.0.0.1:54322/postgres"
+          pnpm exec vitest run --project mr1
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
+          RLS_TEST_MODE: supabase
+          RLS_CONTRACT_PHASE: after-g1
+      - name: Apply M6-D references after inactive M-R1; retain denial and Media regressions
+        run: |
+          status="$(pnpm exec supabase status -o env)"
+          eval "$status"
+          case "$API_URL" in
+            http://127.0.0.1:54321|http://localhost:54321) ;;
+            *) echo "Unexpected local Supabase endpoint"; exit 1 ;;
+          esac
+          export SUPABASE_URL="$API_URL"
+          export SUPABASE_ANON_KEY="${ANON_KEY:-$PUBLISHABLE_KEY}"
+          export SUPABASE_SERVICE_ROLE_KEY="$SERVICE_ROLE_KEY"
+          export RLS_M4_DATABASE_URL="postgresql://supabase_admin:postgres@127.0.0.1:54322/postgres"
+          pnpm exec vitest run --project m6d
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
+          RLS_TEST_MODE: supabase
+          RLS_CONTRACT_PHASE: after-g1
+      - name: Test default-off test deletion and R3/M4 regressions
+        run: |
+          status="$(pnpm exec supabase status -o env)"
+          eval "$status"
+          case "$API_URL" in
+            http://127.0.0.1:54321|http://localhost:54321) ;;
+            *) echo "Unexpected local Supabase endpoint"; exit 1 ;;
+          esac
+          export SUPABASE_URL="$API_URL"
+          export SUPABASE_ANON_KEY="${ANON_KEY:-$PUBLISHABLE_KEY}"
+          export SUPABASE_SERVICE_ROLE_KEY="$SERVICE_ROLE_KEY"
+          export RLS_M4_DATABASE_URL="postgresql://supabase_admin:postgres@127.0.0.1:54322/postgres"
+          export PREVIEW_LOCAL_JWT_SECRET="$JWT_SECRET"
+          export PREVIEW_DISPOSABLE_STACK=true
+          pnpm exec vitest run --project test-delete
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
+          RLS_TEST_MODE: supabase
+          RLS_CONTRACT_PHASE: after-g1
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps --only-shell chromium
+      - name: E2E happy paths (Home → feature → save → redisplay), Android emulation
+        run: |
+          status="$(pnpm exec supabase status -o env)"
+          eval "$status"
+          case "$API_URL" in
+            http://127.0.0.1:54321|http://localhost:54321) ;;
+            *) echo "Unexpected local Supabase endpoint"; exit 1 ;;
+          esac
+          export SUPABASE_URL="$API_URL"
+          export SUPABASE_ANON_KEY="${ANON_KEY:-$PUBLISHABLE_KEY}"
+          export NEXT_PUBLIC_SUPABASE_URL="$API_URL"
+          export NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY="${ANON_KEY:-$PUBLISHABLE_KEY}"
+          # Synthetic PR2 fixtures and a test-only dedicated LOGIN; loopback only.
+          export RLS_M4_DATABASE_URL="postgresql://supabase_admin:postgres@127.0.0.1:54322/postgres"
+          pnpm test:e2e
+      - name: Fresh isolated M6/M7; require 16 PASS and zero SKIP
+        run: |
+          # Previous fixtures are incompatible with an empty cutover inventory.
+          # Release this job's disposable stack before starting the isolated one.
+          pnpm exec supabase stop --no-backup
+          pnpm test:m6m7:ci
+      - if: always()
+        run: pnpm exec supabase stop --no-backup
+
+  rls-postgres:
+    name: RLS tests (plain PostgreSQL + shim)
+    needs: classify-changes
+    if: needs.classify-changes.outputs.docs_only != 'true' && needs.classify-changes.outputs.draft_staged != 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: satoyama_rls_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile
+      - name: Two-user RLS tests
+        run: pnpm test:rls
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/satoyama_rls_test
+          RLS_TEST_MODE: shim
+          RLS_CONTRACT_PHASE: before-g0
+      - name: Apply G0 and require current freeze and v2 Media (shim)
+        run: pnpm exec vitest run --project g0
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/satoyama_rls_test
+          RLS_TEST_MODE: shim
+
+      - name: Apply G1 once after G0 (SQL only; no real Storage API evidence)
+        run: pnpm exec vitest run --project g1 --reporter=default --silent=false
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/satoyama_rls_test
+          RLS_TEST_MODE: shim
+          RLS_CONTRACT_PHASE: after-g1
+
+      - name: Apply inactive M-R1 ledger and verify unchanged boundaries (shim)
+        run: pnpm exec vitest run --project mr1
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/satoyama_rls_test
+          RLS_TEST_MODE: shim
+          RLS_CONTRACT_PHASE: after-g1
+
+      - name: Apply M6-D references after inactive M-R1 and verify unchanged boundaries (shim)
+        run: pnpm exec vitest run --project m6d
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/satoyama_rls_test
+          RLS_TEST_MODE: shim
+          RLS_CONTRACT_PHASE: after-g1
+
+      - name: M6 local SQL fixtures against latest migrations (disposable shim DB)
+        # Includes two consecutive 23/23 runs and failure/refusal/parallel cleanup regressions.
+        run: node --test tools/m6-local-sql-ci.test.mjs
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/satoyama_rls_test
+          RLS_TEST_MODE: shim
+      - name: Test default-off test deletion and R3/M4 regressions (shim)
+        run: pnpm exec vitest run --project test-delete
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/satoyama_rls_test
+          RLS_TEST_MODE: shim
+          RLS_CONTRACT_PHASE: after-g1
+
+  ci-gate:
+    name: CI gate
+    needs:
+      - classify-changes
+      - docs-check
+      - checks
+      - rls-supabase
+      - rls-postgres
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required path succeeded
+        shell: bash
+        env:
+          DOCS_ONLY: ${{ needs.classify-changes.outputs.docs_only }}
+          DRAFT_STAGED: ${{ needs.classify-changes.outputs.draft_staged }}
+          CLASSIFY_RESULT: ${{ needs.classify-changes.result }}
+          DOCS_RESULT: ${{ needs.docs-check.result }}
+          CHECKS_RESULT: ${{ needs.checks.result }}
+          RLS_SUPABASE_RESULT: ${{ needs.rls-supabase.result }}
+          RLS_POSTGRES_RESULT: ${{ needs.rls-postgres.result }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$CLASSIFY_RESULT" != "success" ]]; then
+            echo "Change classification did not succeed: $CLASSIFY_RESULT"
+            exit 1
+          fi
+
+          if [[ "$DRAFT_STAGED" == "true" ]]; then
+            echo "Draft checkpoint only. Push the final HEAD without the CI-Stage trailer." | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            exit 1
+          fi
+
+          if [[ "$DOCS_ONLY" == "true" ]]; then
+            if [[ "$DOCS_RESULT" != "success" ]]; then
+              echo "Docs-only changes require Docs check to succeed; got: $DOCS_RESULT"
+              exit 1
+            fi
+            echo "Docs-only CI path succeeded."
+          else
+            if [[ "$CHECKS_RESULT" != "success" ||                   "$RLS_SUPABASE_RESULT" != "success" ||                   "$RLS_POSTGRES_RESULT" != "success" ]]; then
+              echo "Full CI path did not succeed."
+              echo "checks=$CHECKS_RESULT"
+              echo "rls-supabase=$RLS_SUPABASE_RESULT"
+              echo "rls-postgres=$RLS_POSTGRES_RESULT"
+              exit 1
+            fi
+            echo "Full CI path succeeded."
+          fi

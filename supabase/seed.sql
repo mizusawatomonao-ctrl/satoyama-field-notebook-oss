@@ -1,0 +1,3 @@
+-- Local development seed. Intentionally empty in Phase 1.
+-- Create an initial user in Studio (http://127.0.0.1:54323 → Authentication → Add user).
+-- The sign-up trigger always creates a member profile; see docs/SETUP.md.

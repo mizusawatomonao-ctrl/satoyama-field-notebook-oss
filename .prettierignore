@@ -1,0 +1,11 @@
+node_modules
+.next
+out
+pnpm-lock.yaml
+supabase/.temp
+supabase/.branches
+*.md
+public/sw.js
+public/swe-worker-*.js
+test-results
+playwright-report
