@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
-import { Pool } from "pg";
+import { Client, Pool } from "pg";
 import { createClient } from "@supabase/supabase-js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 vi.mock("server-only", () => ({}));
@@ -13,6 +13,8 @@ import { createIdentityVerifier } from "../../src/lib/media/delivery/identity";
 import { registerDelivery } from "../../src/lib/media/delivery/control";
 import { createStoragePreparer } from "../../src/lib/media/delivery/storage";
 import { createUploadIdentityVerifier } from "../../src/lib/media/native-v2/identity";
+import { createOwnerObservationDeleteServer } from "../../src/lib/test-delete/observation-server";
+import { createTestDeleteDb } from "../../src/lib/test-delete/server";
 import {
   observationListRequest,
   parseObservationMedia,
@@ -220,6 +222,7 @@ describe.skipIf(!runtime)("real local Auth/Storage -> selected Survey seal -> M7
         originals: [png, png, png, png],
         derivative: { bytes: webp, width: 1, height: 1 },
         textOnlyArchive: true,
+        emptyDisposalObservations: 3,
         storageKey: (owner, id) => `${owner}/synthetic-originals/${id}.png`,
         upload: async (key, bytes, mimeType) => {
           const path = key.split("/").map(encodeURIComponent).join("/");
@@ -909,7 +912,8 @@ describe.skipIf(!runtime)("real local Auth/Storage -> selected Survey seal -> M7
       const inventory = buildInventory(capture, "synthetic-v02", "local-only-second-survey");
       const manifests = buildProvisionalManifests(inventory);
       expect(manifests).toHaveLength(7);
-      const second = manifests.find((m) => m.manifest.target.survey_id !== s0)!;
+      const second = manifests.find((m) => m.manifest.target.survey_id === fixture.disposalSurvey)!;
+      expect(second.manifest.target.survey_id).not.toBe(s0);
       const source = second.manifest.records.surveys![0];
       const secondTarget = {
         ...fixture.target,
@@ -970,6 +974,238 @@ describe.skipIf(!runtime)("real local Auth/Storage -> selected Survey seal -> M7
       await originalBytes();
     } finally {
       db.release();
+    }
+  });
+
+  it("disposes only a text-only descendant of the real seal and cutover, and recovers its original request", async () => {
+    const url = new URL(runtime!.adminUrl);
+    const login = `migrated_disposal_${randomBytes(8).toString("hex")}`;
+    const password = randomBytes(24).toString("hex");
+    await admin!.query(
+      `create role ${login} login noinherit password '${password}'; grant test_delete_server to ${login}`,
+    );
+    url.username = login;
+    url.password = password;
+    const caller = new Client({ connectionString: url.href });
+    await caller.connect();
+    try {
+      await caller.query("set role test_delete_server");
+      const authority = { version: 1, generation: "2", types: ["migrated_empty_observation"] };
+      const enabled = {
+        NEXT_PUBLIC_SUPABASE_URL: runtime!.projectUrl,
+        NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: runtime!.publishableKey,
+        NATIVE_MEDIA_UPLOAD_STORAGE_KEY: runtime!.serviceKey,
+        TEST_DELETE_DATABASE_URL: url.href,
+        TEST_DELETE_UI_ENABLED: "true",
+        TEST_DELETE_NO_MEDIA_ENABLED: "true",
+        TEST_DELETE_OBSERVATION_ENABLED: "true",
+        TEST_DELETE_OWNER_OBSERVATION_ADMISSION_ENABLED: "true",
+        TEST_DELETE_EXTENDED_ENABLED: "true",
+      };
+      const auth = () => request();
+      const db = createTestDeleteDb({ connectionString: url.href, ssl: false });
+      const server = (configuration?: typeof authority, transport = db) =>
+        createOwnerObservationDeleteServer(
+          {
+            ...enabled,
+            TEST_DELETE_DISPOSAL_AUTHORITY: configuration && JSON.stringify(configuration),
+          },
+          transport,
+        );
+      const run = server(authority);
+      const { owner, ownerParticipant, emptyDisposalObservations, disposalSurvey } = fixture;
+      const first = { observationId: emptyDisposalObservations[0].id, requestId: randomUUID() };
+      const protectedTarget = {
+        observationId: emptyDisposalObservations[1].id,
+        requestId: randomUUID(),
+      };
+      const legacyTarget = {
+        observationId: emptyDisposalObservations[2].id,
+        requestId: randomUUID(),
+      };
+      const check = { action: "preview" as const, ...first };
+      await admin!.query("select private.test_delete_manage_owner_account($1,$2,true)", [
+        owner,
+        ownerParticipant,
+      ]);
+      expect((await run(auth(), check)).status).toBe("needs_check");
+      await admin!.query(
+        "select private.disposal_configure(1,array['migrated_empty_observation'],$1)",
+        [login],
+      );
+      await expect(
+        admin!.query("select private.disposal_configure(2,array['a_preview_only'],$1)", [login]),
+      ).rejects.toMatchObject({ code: "42501" });
+      expect((await server()(auth(), check)).status).toBe("needs_check");
+      const identity = await createUploadIdentityVerifier(
+        runtime!.projectUrl,
+        runtime!.publishableKey,
+      )(auth(), signal());
+      await expect(
+        db.bundleUi(identity, "preview", first.observationId, first.requestId, {
+          allowExtended: true,
+          allowOwner: true,
+          protocolVersion: 2,
+        }),
+      ).rejects.toThrow();
+      const status = async (targetId: string) =>
+        (
+          await caller.query(
+            `select private.migrated_disposal_ui($1,$2,$3,$4,'inventory_status',$5,null,null,false,$6) payload`,
+            [
+              identity.subject,
+              identity.expiresAt,
+              identity.binding,
+              identity.authSessionId,
+              targetId,
+              { surveyId: disposalSurvey },
+            ],
+          )
+        ).rows[0].payload;
+      expect(await status(first.observationId)).toEqual({ state: "present" });
+
+      const preview = await run(auth(), check);
+      expect(preview).toMatchObject({ status: "preview", confirmationVersion: 2 });
+      if (preview.status !== "preview") throw new Error("migrated fixture preview unavailable");
+      const consent = {
+        action: "confirm" as const,
+        ...first,
+        token: preview.token,
+        confirmationVersion: 2 as const,
+        confirmed: true as const,
+      };
+      const evidence = async () =>
+        (
+          await admin!.query(
+            `select to_jsonb(c) completion,to_jsonb(a) approval,to_jsonb(k) receipt,to_jsonb(s) seal
+         from private.legacy_survey_cutover_completions c
+         join private.m6_selected_seal_receipts k on k.readiness_id=c.readiness_id
+         join private.media_cutover_target_registrations a on (a.survey_id,a.revision)=(k.survey_id,k.approval_revision)
+         join private.media_storage_seals s on s.survey_id=c.survey_id where c.survey_id=$1`,
+            [disposalSurvey],
+          )
+        ).rows[0];
+      const beforeEvidence = await evidence();
+      await expect(
+        admin!.query("delete from public.observations where id=$1", [first.observationId]),
+      ).rejects.toMatchObject({ code: "42501" });
+      await expect(
+        caller.query("select * from private.migrated_disposal_delete_gate"),
+      ).rejects.toMatchObject({ code: "42501" });
+
+      expect(
+        await run(auth(), { action: "stop", observationId: protectedTarget.observationId }),
+      ).toEqual({ status: "stopped" });
+      expect((await run(auth(), { action: "preview", ...protectedTarget })).status).toBe(
+        "needs_check",
+      );
+      await admin!.query("select private.test_delete_manage_owner_account($1,$2,true)", [
+        owner,
+        ownerParticipant,
+      ]);
+      expect((await run(auth(), consent)).status).toBe("review_again");
+      const fresh = await run(auth(), check);
+      if (fresh.status !== "preview") throw new Error("updated fixture preview unavailable");
+      await admin!.query("select private.disposal_configure(2,'{}',null)");
+      expect((await run(auth(), { ...consent, token: fresh.token })).status).toBe("review_again");
+      await admin!.query(
+        "select private.disposal_configure(3,array['migrated_empty_observation'],$1)",
+        [login],
+      );
+      const configuration = { ...authority, generation: "4" };
+      const active = server(configuration);
+      const current = await active(auth(), check);
+      if (current.status !== "preview") throw new Error("current fixture preview unavailable");
+      const transport = vi.spyOn(globalThis, "fetch");
+      try {
+        const lostCommit = vi.fn<typeof db.bundleUi>(async (...args) => {
+          const result = await db.bundleUi(...args);
+          if (args[1] === "request") throw new Error("synthetic lost commit acknowledgement");
+          return result;
+        });
+        await server(configuration, { ...db, bundleUi: lostCommit })(auth(), {
+          ...consent,
+          token: current.token,
+        });
+        expect(lostCommit.mock.calls.filter((call) => call[1] === "request")).toHaveLength(1);
+        const recovered = await server(configuration)(auth(), { action: "inspect", ...first });
+        expect(recovered).toMatchObject({ status: "done", requestId: first.requestId });
+        expect(
+          transport.mock.calls.some(([input]) =>
+            String(input instanceof Request ? input.url : input).includes("/storage/"),
+          ),
+        ).toBe(false);
+      } finally {
+        transport.mockRestore();
+      }
+      expect(await status(first.observationId)).toMatchObject({
+        state: "disposed",
+        requestId: first.requestId,
+      });
+      expect(await evidence()).toEqual(beforeEvidence);
+      expect(
+        (
+          await admin!.query(
+            `select
+          (select count(*)::int from public.observations where id=$1) live,
+          (select count(*)::int from public.observations where id=$2) protected,
+          (select count(*)::int from private.migrated_disposal_tombstones where observation_id=$1) typed,
+          (select count(*)::int from private.test_delete_tombstones where id_kind='client_sync' and target_id=$3) replay,
+          (select count(*)::int from public.observation_time_change_events where observation_id=$1) history,
+          (select count(*)::int from private.migrated_disposal_delete_gate) permits`,
+            [
+              first.observationId,
+              protectedTarget.observationId,
+              emptyDisposalObservations[0].clientId,
+            ],
+          )
+        ).rows[0],
+      ).toEqual({ live: 0, protected: 1, typed: 1, replay: 1, history: 0, permits: 0 });
+
+      const oldScope = randomUUID();
+      await admin!.query(
+        `insert into private.test_delete_scopes
+           (id,auth_subject,participant_id,survey_id,stage,created_from,created_until,lineage,
+            review_sha256,reviewed_at,scientific_nonadoption_confirmed,external_use_review_complete,enabled)
+          values($1,$2,$3,$4,'T0',now()-interval '1 day',now()+interval '1 day','official_operation',
+            repeat('a',64),now(),true,true,true)`,
+        [oldScope, owner, ownerParticipant, disposalSurvey],
+      );
+      const checkLegacy = { action: "preview" as const, ...legacyTarget };
+      expect((await active(auth(), checkLegacy)).status).toBe("needs_check");
+      await admin!.query(
+        `insert into private.migrated_disposal_scope_reviews
+          select s.id,c.operation_id,private.disposal_row_digest(private.test_delete_scope_snapshot(s)),
+            clock_timestamp()-interval '1 day'
+          from private.test_delete_scopes s
+          join private.legacy_survey_cutover_completions c on c.survey_id=s.survey_id
+          where s.id=$1`,
+        [oldScope],
+      );
+      expect((await active(auth(), checkLegacy)).status).toBe("needs_check");
+      await admin!.query(
+        "update private.migrated_disposal_scope_reviews set valid_until=clock_timestamp()+interval '1 day' where scope_id=$1",
+        [oldScope],
+      );
+      const legacyPreview = await active(auth(), checkLegacy);
+      expect(legacyPreview.status).toBe("preview");
+      if (legacyPreview.status !== "preview")
+        throw new Error("explicit legacy migration review unavailable");
+      await admin!.query("update private.test_delete_scopes set enabled=false where id=$1", [
+        oldScope,
+      ]);
+      expect(
+        (await active(auth(), { ...consent, ...legacyTarget, token: legacyPreview.token })).status,
+      ).toBe("review_again");
+      expect(await status(legacyTarget.observationId)).toEqual({ state: "present" });
+      await admin!.query("select private.disposal_configure(4,'{}',null)");
+      expect(await server()(auth(), { action: "inspect", ...first })).toMatchObject({
+        status: "done",
+        requestId: first.requestId,
+      });
+      await originalBytes();
+    } finally {
+      await caller.end();
     }
   });
 });

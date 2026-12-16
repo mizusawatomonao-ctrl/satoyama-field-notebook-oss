@@ -79,7 +79,7 @@ export function ownerDeleteCall(
 export async function confirmOwnerDelete(
   namespace: ActiveNamespace,
   signal: AbortSignal,
-  target: DeleteReceipt & { token: string; confirmationVersion?: 1 },
+  target: DeleteReceipt & { token: string; confirmationVersion?: 1 | 2 },
   bundle = false,
 ): Promise<DeleteOutput> {
   return withNativeMediaContext(namespace, signal, (context) =>
@@ -246,7 +246,7 @@ export const observationDeleteCall = (
 export const confirmObservationDelete = (
   namespace: ActiveNamespace,
   signal: AbortSignal,
-  target: DeleteReceipt & { token: string; confirmationVersion?: 1 },
+  target: DeleteReceipt & { token: string; confirmationVersion?: 1 | 2 },
 ) => confirmOwnerDelete(namespace, signal, target, true);
 export const readObservationReceipts = (namespace: ActiveNamespace) =>
   readReceipts(namespace, true);

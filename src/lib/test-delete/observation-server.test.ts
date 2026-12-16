@@ -183,7 +183,7 @@ test.each(["processing", "needs_check"] as const)(
       "inspect",
       target.observationId,
       target.requestId,
-      { showHistory: true, protocolVersion: 2 },
+      { showHistory: true, protocolVersion: 2, migratedProtocol: 1 },
     );
     expect(mocks.ui.mock.calls.filter((c) => c[1] === "request")).toHaveLength(1);
   },

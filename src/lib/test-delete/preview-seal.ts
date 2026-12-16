@@ -25,10 +25,17 @@ const proof = z
 // Reuse the dedicated server credential, with domain separation, rather than
 // issuing a Production secret or trusting a key supplied in a browser cookie.
 // Rotation invalidates outstanding previews and requires fresh confirmation.
-export function createPreviewSeal(databaseUrl: string, ownerObservation = false) {
-  const domain = ownerObservation
-    ? "satoyama/test-delete/owner-observation-preview/v2"
-    : "satoyama/test-delete/preview/v1";
+export function createPreviewSeal(
+  databaseUrl: string,
+  ownerObservation = false,
+  migratedObservation = false,
+) {
+  const domain = migratedObservation
+    ? "satoyama/test-delete/migrated-observation-preview/v3"
+    : ownerObservation
+      ? "satoyama/test-delete/owner-observation-preview/v2"
+      : "satoyama/test-delete/preview/v1";
+  const prefix = migratedObservation ? "m1." : ownerObservation ? "v2." : "";
   const password = decodeURIComponent(new URL(databaseUrl).password);
   if (password.length < 32) throw new Error("test_delete_unavailable");
   const key = Buffer.from(hkdfSync("sha256", password, domain, "aes-256-gcm", 32));
@@ -64,11 +71,12 @@ export function createPreviewSeal(databaseUrl: string, ownerObservation = false)
         cipher.update(JSON.stringify(value), "utf8"),
         cipher.final(),
       ]);
-      return `${ownerObservation ? "v2." : ""}${Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64url")}`;
+      return `${prefix}${Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64url")}`;
     },
     open(token: string, identity: UploadIdentity) {
-      if (token.startsWith("v2.") !== ownerObservation) throw new Error("test_delete_unavailable");
-      const bytes = Buffer.from(ownerObservation ? token.slice(3) : token, "base64url");
+      if ((prefix && !token.startsWith(prefix)) || (!prefix && token.includes(".")))
+        throw new Error("test_delete_unavailable");
+      const bytes = Buffer.from(token.slice(prefix.length), "base64url");
       const cipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(0, 12));
       cipher.setAAD(Buffer.from(domain));
       cipher.setAuthTag(bytes.subarray(12, 28));

@@ -204,6 +204,15 @@ export default async function setup() {
           "utf8",
         ),
       );
+    for (const [relation, file] of [
+      ["private.disposal_authority", "20261215043135_remaining_disposal_authority.sql"],
+      [
+        "private.migrated_disposal_tombstones",
+        "20261215043354_migrated_empty_observation_disposal.sql",
+      ],
+    ])
+      if (!(await db.query("select to_regclass($1) t", [relation])).rows[0].t)
+        await db.query(await readFile(`supabase/migrations/${file}`, "utf8"));
   } finally {
     await db.end();
   }

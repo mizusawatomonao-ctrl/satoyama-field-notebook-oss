@@ -101,7 +101,7 @@ function CleanupBody({
   const [nextJobsCursor, setNextJobsCursor] = useState<DeleteCursor | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [previews, setPreviews] = useState<
-    (DeleteSummary & { token: string; requestId: string; confirmationVersion?: 1 })[]
+    (DeleteSummary & { token: string; requestId: string; confirmationVersion?: 1 | 2 })[]
   >([]);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -370,12 +370,17 @@ function CleanupBody({
                       写真 {p.attachments?.photos ?? 0}件・動画 {p.attachments?.videos ?? 0}件 ／
                       原本 {p.attachments?.bytes ?? 0}バイト
                     </p>
-                    <p>
-                      専有の縮小画像・動画代表画像は最大{p.attachments?.derivatives ?? 0}
-                      件、本人修正履歴 {p.attachments?.history ?? 0}件、サーバー受領記録{" "}
-                      {(p.attachments?.photos ?? 0) + (p.attachments?.videos ?? 0)}件、本人配信記録{" "}
-                      {p.attachments?.delivery ?? 0}件も削除範囲です。
-                    </p>
+                    {p.locationLabel ? <p>{p.locationLabel}</p> : null}
+                    {p.confirmationVersion === 2 ? (
+                      <p>移行時・現在とも写真と動画は0件です。元の移行記録は保持します。</p>
+                    ) : (
+                      <p>
+                        専有の縮小画像・動画代表画像は最大{p.attachments?.derivatives ?? 0}
+                        件、本人修正履歴 {p.attachments?.history ?? 0}件、サーバー受領記録{" "}
+                        {(p.attachments?.photos ?? 0) + (p.attachments?.videos ?? 0)}
+                        件、本人配信記録 {p.attachments?.delivery ?? 0}件も削除範囲です。
+                      </p>
+                    )}
                   </>
                 ) : null}
               </li>
@@ -399,7 +404,9 @@ function CleanupBody({
                 checked={confirmed}
                 onChange={(event) => setConfirmed(event.target.checked)}
               />{" "}
-              選んだ観察は科学的に採用されておらず、共有や報告などの外部利用もありません。
+              {previews.some((p) => p.confirmationVersion === 2)
+                ? "選んだ観察の研究・調査・団体・外部利用は私が管理しています。科学・報告採用、共有、外部受領、未解決の団体保管責任はありません。将来の採用・外部提供の前に観察画面で削除を停止し、処理中は採用・外部提供を始めません。"
+                : "選んだ観察は科学的に採用されておらず、共有や報告などの外部利用もありません。"}
             </label>
           ) : null}
           <button

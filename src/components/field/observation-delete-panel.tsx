@@ -206,6 +206,34 @@ function DeletePanel({
 
   const summary = state.kind === "preview" ? state.value.summary : null;
   const attachments = summary?.attachments;
+  const migrated = state.kind === "preview" && state.value.confirmationVersion === 2;
+
+  async function stopDisposal() {
+    const token = installationRuntime.capture(namespace);
+    if (!token || inFlight.current) return;
+    const controller = new AbortController();
+    inFlight.current = controller;
+    setBusy(true);
+    try {
+      const result = await observationDeleteCall(namespace, controller.signal, {
+        action: "stop",
+        observationId,
+      });
+      if (installationRuntime.isCurrent(token))
+        setState({
+          kind: "ready",
+          message:
+            result.status === "stopped" ? "削除を停止しました。" : "停止を確認できませんでした。",
+        });
+    } catch {
+      if (installationRuntime.isCurrent(token))
+        setState({ kind: "ready", message: "停止を確認できませんでした。" });
+    } finally {
+      inFlight.current = null;
+      if (installationRuntime.isCurrent(token)) setBusy(false);
+    }
+  }
+
   return (
     <Card title="観察を整理">
       <div className="space-y-3">
@@ -258,7 +286,10 @@ function DeletePanel({
             {summary.notes ? (
               <p className="whitespace-pre-wrap break-words">{summary.notes}</p>
             ) : null}
-            {attachments ? (
+            {summary.locationLabel ? <p>{summary.locationLabel}</p> : null}
+            {migrated ? (
+              <p>移行時・現在とも写真と動画は0件です。元の移行記録は保持します。</p>
+            ) : attachments ? (
               <p>
                 専有の写真 {attachments.photos}件・動画 {attachments.videos}
                 件と、縮小画像・動画代表画像 （最大{attachments.derivatives}件）を削除します。
@@ -272,7 +303,9 @@ function DeletePanel({
                 checked={confirmed}
                 onChange={(event) => setConfirmed(event.target.checked)}
               />{" "}
-              この観察は科学的に採用されておらず、共有や報告などの外部利用もありません。
+              {migrated
+                ? "この観察の研究・調査・団体・外部利用は私が管理しています。科学・報告採用、共有、外部受領、未解決の団体保管責任はありません。将来の採用・外部提供の前に削除を停止し、処理中は採用・外部提供を始めません。"
+                : "この観察は科学的に採用されておらず、共有や報告などの外部利用もありません。"}
             </label>
             <div className="flex flex-wrap gap-2">
               <button
@@ -291,6 +324,16 @@ function DeletePanel({
               >
                 キャンセル
               </button>
+              {migrated ? (
+                <button
+                  type="button"
+                  className={secondaryButtonClass}
+                  disabled={busy}
+                  onClick={() => void stopDisposal()}
+                >
+                  この観察の削除を停止
+                </button>
+              ) : null}
             </div>
           </div>
         ) : state.kind === "done" ? (

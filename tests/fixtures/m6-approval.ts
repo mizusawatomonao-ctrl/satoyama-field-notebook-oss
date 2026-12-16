@@ -17,6 +17,7 @@ export async function m6ApprovalFixture(
     upload?: (key: string, bytes: Buffer, mimeType: string) => Promise<void>;
     derivative?: { bytes: Buffer; width: number; height: number };
     textOnlyArchive?: boolean;
+    emptyDisposalObservations?: number;
   } = {},
 ) {
   const owner = options.accounts?.owner ?? randomUUID(),
@@ -83,6 +84,7 @@ export async function m6ApprovalFixture(
     await claims(owner);
     const surveys = Array.from({ length: 8 }, () => randomUUID());
     const survey = surveys[0];
+    const disposalSurvey = surveys[2];
     const observations = Array.from({ length: 3 }, () => randomUUID());
     const media = Array.from({ length: 4 }, () => randomUUID());
     await db.query("set local session_replication_role='replica'");
@@ -99,6 +101,24 @@ export async function m6ApprovalFixture(
       (id,owner_id,survey_id,creator_participant_id,observed_at,notes,archived_at)
       values($1,$2,$3,$4,'2026-10-01T00:10:00Z','synthetic retained science',$5)`,
         [id, owner, survey, ownerParticipant, i === 2 ? "2026-10-01T01:00:00Z" : null],
+      );
+    const emptyDisposalObservations = Array.from(
+      { length: options.emptyDisposalObservations ?? 0 },
+      () => ({ id: randomUUID(), clientId: randomUUID() }),
+    );
+    for (const [index, { id, clientId }] of emptyDisposalObservations.entries())
+      await db.query(
+        `insert into public.observations
+          (id,owner_id,observer_id,survey_id,creator_participant_id,client_sync_id,observed_at,observed_at_source,notes)
+          values($1,$2,$2,$3,$4,$5,'2026-10-01T00:10:00Z',$6,'synthetic text-only disposal')`,
+        [id, owner, disposalSurvey, ownerParticipant, clientId, index === 0 ? "manual" : "unknown"],
+      );
+    if (emptyDisposalObservations.length)
+      await db.query(
+        `insert into public.observation_time_change_events
+          (owner_id,observation_id,changed_by,old_observed_at,new_observed_at,old_source,new_source,reason)
+          values($1,$2,$1,'2026-10-01T00:09:00Z','2026-10-01T00:10:00Z','unknown','manual','synthetic correction')`,
+        [owner, emptyDisposalObservations[0].id],
       );
     for (const [i, id] of media.entries()) {
       const bytes = options.originals?.[i] ?? Buffer.from(`synthetic-original-${i}`);
@@ -192,6 +212,8 @@ export async function m6ApprovalFixture(
       context,
       target,
       observations,
+      emptyDisposalObservations,
+      disposalSurvey,
       media,
       material: { inventory, manifests, index: manifestIndex(manifests) },
       derivativeExpectation,
