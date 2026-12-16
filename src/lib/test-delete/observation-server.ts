@@ -10,6 +10,7 @@ import { createPreviewSeal, manifestDigest } from "./preview-seal";
 import { createPhotoStorage } from "./photo-storage";
 import { reconcilePhoto } from "./photo-server";
 import { observationDeleteEnabled } from "./features";
+import { readDisposalAuthority } from "./disposal-authority";
 import {
   cleanupStatusVersionHeader,
   deleteOutput,
@@ -19,6 +20,7 @@ import {
 } from "./contract";
 
 const closedObservation = "t0_observation_v2";
+const migratedObservation = "migrated_empty_observation";
 
 /** One durable parent fixes the complete closure. Exact media jobs use #177's
  * bytes/metadata/tombstone reconciliation and their own session leases. */
@@ -68,18 +70,24 @@ export async function reconcileObservation(
 
 export function createOwnerObservationDeleteServer(
   env: Record<string, string | undefined> = process.env,
+  db = createTestDeleteDb(testDeleteDbConfig(env)),
 ) {
-  const db = createTestDeleteDb(testDeleteDbConfig(env));
   const verify = createUploadIdentityVerifier(
     env.NEXT_PUBLIC_SUPABASE_URL ?? "",
     env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ?? "",
   );
   const seal = createPreviewSeal(env.TEST_DELETE_DATABASE_URL ?? "");
   const ownerSeal = createPreviewSeal(env.TEST_DELETE_DATABASE_URL ?? "", true);
+  const migratedSeal = createPreviewSeal(env.TEST_DELETE_DATABASE_URL ?? "", false, true);
   const allowOwner = env.TEST_DELETE_OWNER_OBSERVATION_ADMISSION_ENABLED === "true";
   const allowExtended = env.TEST_DELETE_EXTENDED_ENABLED === "true";
-  const protocol = { protocolVersion: 2 };
-  const admission = { ...protocol, allowOwner, allowExtended };
+  const protocol = { protocolVersion: 2, migratedProtocol: 1 };
+  const admission = {
+    ...protocol,
+    allowOwner,
+    allowExtended,
+    disposalConfig: readDisposalAuthority(env.TEST_DELETE_DISPOSAL_AUTHORITY),
+  };
   const storage = createPhotoStorage(
     env.NEXT_PUBLIC_SUPABASE_URL ?? "",
     env.NATIVE_MEDIA_UPLOAD_STORAGE_KEY ?? "",
@@ -106,6 +114,10 @@ export function createOwnerObservationDeleteServer(
     if (identity.anonymous || !identity.authSessionId) return { status: "unavailable" };
     if (input.action === "candidate")
       return deleteOutput.parse(await db.candidate(identity, input.observationId, input.marked));
+    if (input.action === "stop") {
+      const result = await db.bundleUi(identity, "stop", input.observationId, null, protocol);
+      return { status: result.state === "stopped" ? "stopped" : "unavailable" };
+    }
     const finish = async (
       job: Record<string, unknown>,
       observationId: string,
@@ -123,11 +135,20 @@ export function createOwnerObservationDeleteServer(
           throw new Error("test_delete_current_job_unavailable");
         return known;
       };
-      if (job.kind === closedObservation) {
+      if (job.kind === closedObservation || job.kind === migratedObservation) {
         const known = await authorize(await verify(request, AbortSignal.timeout(5000)));
+        if (known.kind === migratedObservation && known.state === "unexplained_missing")
+          return deleteOutput.parse({
+            status: "needs_check",
+            requestId: known.requestId,
+            ...(showHistory &&
+              typeof known.lastConfirmedAt === "string" && {
+                lastConfirmedAt: known.lastConfirmedAt,
+              }),
+          });
         if (
-          known.kind !== closedObservation ||
-          known.state !== "done" ||
+          known.kind !== job.kind ||
+          known.state !== (job.kind === migratedObservation ? "disposed" : "done") ||
           typeof known.checkedAt !== "string"
         )
           throw new Error("test_delete_current_job_unavailable");
@@ -205,7 +226,9 @@ export function createOwnerObservationDeleteServer(
       }
       const manifest = value.manifest as Record<string, unknown>;
       if (
-        (manifest.kind !== "t0_observation" && manifest.kind !== closedObservation) ||
+        (manifest.kind !== "t0_observation" &&
+          manifest.kind !== closedObservation &&
+          manifest.kind !== migratedObservation) ||
         manifest.observation_id !== input.observationId
       )
         throw new Error("test_delete_target_mismatch");
@@ -215,22 +238,40 @@ export function createOwnerObservationDeleteServer(
       return {
         status: "preview",
         summary: summarySchema.parse(value.summary),
-        token: (owner ? ownerSeal : seal).seal(
+        token: (manifest.kind === migratedObservation
+          ? migratedSeal
+          : owner
+            ? ownerSeal
+            : seal
+        ).seal(
           identity,
           input.observationId,
           input.requestId,
           value.manifest as Record<string, unknown>,
         ),
-        ...((owner || manifest.kind === closedObservation) && { confirmationVersion: 1 as const }),
+        ...(manifest.kind === migratedObservation
+          ? { confirmationVersion: 2 as const }
+          : (owner || manifest.kind === closedObservation) && { confirmationVersion: 1 as const }),
       };
     }
     let confirmed;
+    const migratedConsent = input.token.startsWith("m1.");
     try {
-      confirmed = (input.token.startsWith("v2.") ? ownerSeal : seal).open(input.token, identity);
+      confirmed = (
+        migratedConsent ? migratedSeal : input.token.startsWith("v2.") ? ownerSeal : seal
+      ).open(input.token, identity);
     } catch {
       return { status: "review_again" };
     }
     const { observationId, requestId } = confirmed;
+    if (
+      migratedConsent &&
+      (!("confirmed" in input) ||
+        input.observationId !== observationId ||
+        input.requestId !== requestId ||
+        input.confirmationVersion !== 2)
+    )
+      return { status: "review_again" };
     if (
       confirmed.owner &&
       (!("confirmed" in input) ||
@@ -247,7 +288,11 @@ export function createOwnerObservationDeleteServer(
     try {
       const value = await db.bundleUi(identity, "preview", observationId, requestId, admission);
       manifest = value.manifest as Record<string, unknown>;
-      if (manifestDigest(manifest) !== confirmed.digest || manifest.scope_id !== confirmed.scopeId)
+      if (
+        (manifest.kind === migratedObservation) !== migratedConsent ||
+        manifestDigest(manifest) !== confirmed.digest ||
+        manifest.scope_id !== confirmed.scopeId
+      )
         return { status: "review_again" };
       const scope = manifest.scope as Record<string, unknown> | undefined;
       if (
@@ -277,16 +322,24 @@ export function createOwnerObservationDeleteServer(
         "request",
         observationId,
         requestId,
-        confirmed.owner || manifest.kind === closedObservation
+        migratedConsent
           ? {
-              allowOwner,
-              ...(manifest.kind === closedObservation && { ...protocol, allowExtended }),
+              ...admission,
               manifest,
               confirmed: true,
-              confirmationVersion: 1,
+              confirmationVersion: 2,
               expiresMs: confirmed.expires,
             }
-          : manifest,
+          : confirmed.owner || manifest.kind === closedObservation
+            ? {
+                allowOwner,
+                ...(manifest.kind === closedObservation && { ...protocol, allowExtended }),
+                manifest,
+                confirmed: true,
+                confirmationVersion: 1,
+                expiresMs: confirmed.expires,
+              }
+            : manifest,
       );
       if (typeof job.job_id !== "string") return { status: "needs_check" };
       return finish(job, observationId, requestId);

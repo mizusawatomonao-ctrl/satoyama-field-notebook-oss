@@ -31,7 +31,7 @@ export const observationDeleteInput = z.union([
     token: z.string().min(1).max(4096),
     observationId: id,
     requestId: id,
-    confirmationVersion: z.literal(1),
+    confirmationVersion: z.union([z.literal(1), z.literal(2)]),
     confirmed: z.literal(true),
   }),
   z.strictObject({
@@ -39,6 +39,7 @@ export const observationDeleteInput = z.union([
     observationId: id,
     marked: z.boolean().optional(),
   }),
+  z.strictObject({ action: z.literal("stop"), observationId: id }),
   z.strictObject({
     action: z.literal("inspect"),
     observationId: id,
@@ -53,6 +54,7 @@ export const summarySchema = z
     name: z.string().max(10000),
     observedAt: z.string().nullable(),
     notes: z.string().nullable().optional(),
+    locationLabel: z.string().nullable().optional(),
     attachments: z
       .strictObject({
         photos: z.number().int().nonnegative(),
@@ -102,10 +104,11 @@ export const deleteOutput = z.discriminatedUnion("status", [
       status: z.literal("preview"),
       summary: summarySchema,
       token: z.string(),
-      confirmationVersion: z.literal(1).optional(),
+      confirmationVersion: z.union([z.literal(1), z.literal(2)]).optional(),
     })
     .strict(),
   z.strictObject({ status: z.literal("candidate"), marked: z.boolean() }),
+  z.strictObject({ status: z.literal("stopped") }),
   z
     .object({
       status: z.enum([

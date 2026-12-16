@@ -218,7 +218,7 @@ async function main() {
       console.log(`${project}: PASS ${expected}, FAIL 0, SKIP 0, TODO 0`);
     };
     stage = "M6/M7 integration";
-    await runTests("m6m7", 16, ["tests/m6m7/cutover.test.ts"], { M6_M7_RUNTIME_FILE: runtimeFile });
+    await runTests("m6m7", 17, ["tests/m6m7/cutover.test.ts"], { M6_M7_RUNTIME_FILE: runtimeFile });
     success = true;
   } catch {
     console.error(`M6/M7 CI FAILED during ${stage}; private child output withheld`);

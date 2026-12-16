@@ -138,7 +138,7 @@ export function createTestDeleteDb(config: ClientConfig) {
     },
     bundleUi(
       identity: UploadIdentity,
-      action: "list" | "preview" | "request" | "inspect",
+      action: "list" | "preview" | "request" | "inspect" | "stop",
       observationId: string | null = null,
       requestId: string | null = null,
       preview: unknown = null,
