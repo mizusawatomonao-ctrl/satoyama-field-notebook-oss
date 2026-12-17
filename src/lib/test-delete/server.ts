@@ -123,7 +123,7 @@ export function createTestDeleteDb(config: ClientConfig) {
       input: unknown = null,
     ) {
       if (identity.anonymous || !identity.authSessionId)
-        throw new Error("original_retirement_unavailable");
+        throw new TestDeleteRejected("original_retirement_unavailable");
       return transaction("select private.retire_original($1,$2,$3,$4,$5,$6,$7,$8,$9) payload", [
         identity.subject,
         identity.expiresAt,

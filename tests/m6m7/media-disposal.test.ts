@@ -13,6 +13,7 @@ import { createOwnerObservationDeleteServer } from "../../src/lib/test-delete/ob
 import { createRetirementStorage } from "../../src/lib/media/original-custody/retirement-storage";
 import { readBack } from "../../src/lib/media/original-custody/browser";
 import { createRetirementWorkflow, type Target } from "../../tools/original-retirement/workflow";
+import { createDrainReviewer } from "../../tools/original-retirement/drain";
 
 vi.mock("server-only", () => ({}));
 const runtimeFile = process.env.M6_M7_RUNTIME_FILE;
@@ -185,6 +186,41 @@ it
           entry: (action, item, input) =>
             db.retireOriginal(identity, action, item.survey, item.id, item.operation, input),
           storage: createRetirementStorage(runtime.projectUrl, runtime.serviceKey),
+          reviewDrain: createDrainReviewer({
+            async observe(targets) {
+              return new Map(
+                targets.map(({ operation }) => [
+                  operation,
+                  { reference: "isolated migrated object and no preceding Storage work", work: [] },
+                ]),
+              );
+            },
+            async record(target, reference) {
+              const {
+                rows: [row],
+              } = await pool.query(
+                `with checked as (select clock_timestamp() verified_at)
+                insert into private.original_retirement_drain_receipts
+                  (operation_id,storage_identity,after_attempt,verified_at,valid_until,evidence_reference)
+                select r.id,r.storage_identity,0,checked.verified_at,checked.verified_at+interval '5 minutes',$5
+                  from private.original_retirements r cross join checked
+                  where r.id=$1 and r.approval_sha256=$2 and r.storage_identity=$3
+                    and r.storage_identity=private.original_retirement_catalog_identity(r.bucket,r.path)
+                    and r.media_id=$4 and r.state='retirement_pending'
+                    and not exists(select 1 from private.original_retirement_events e where e.operation_id=r.id)
+                  returning jsonb_build_object('verifiedAt',verified_at,'validUntil',valid_until,
+                    'evidenceReference',evidence_reference) receipt`,
+                [
+                  target.operation,
+                  target.approval,
+                  target.storageIdentity,
+                  target.media,
+                  reference,
+                ],
+              );
+              return row.receipt;
+            },
+          }),
           async external(row) {
             const verified = await readBack(
               row,
@@ -218,26 +254,19 @@ it
           } satisfies Target,
           signal(),
         );
-        const approval = "ac".repeat(32);
         expect(planned.hold).toBeNull();
-        expect(await workflow.process("stage", planned, approval, signal())).toMatchObject({
-          state: "retirement_pending",
-          hold: null,
-        });
-        // Advance only the fixture's clock anchor for the existing 300-second C gate.
-        await pool.query(
-          "update private.original_retirements set started_at=clock_timestamp()-interval '6 minutes' where id=$1",
-          [operation],
+        const approvedPlan = new TextEncoder().encode(
+          JSON.stringify({
+            schema: "satoyama-original-retirement-plan",
+            version: 1,
+            project: "synthetic",
+            targets: [planned],
+          }),
         );
-        await pool.query(
-          `insert into private.original_retirement_drain_receipts (operation_id,storage_identity,valid_until,evidence_reference)
-          select id,storage_identity,clock_timestamp()+interval '5 minutes','synthetic original only' from private.original_retirements where id=$1`,
-          [operation],
-        );
-        expect(await workflow.process("execute", planned, approval, signal())).toMatchObject({
-          state: "server_original_retired",
-          hold: null,
-        });
+        const approval = createHash("sha256").update(approvedPlan).digest("hex");
+        expect(await workflow.runBatch(approvedPlan, approval, signal())).toMatchObject([
+          { state: "server_original_retired", hold: null, outcome: "succeeded" },
+        ]);
         retirementEvidence = await readRetirement();
         expect((await storage.download(original)).error).not.toBeNull();
       }

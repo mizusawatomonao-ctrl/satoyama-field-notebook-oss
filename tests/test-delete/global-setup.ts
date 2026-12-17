@@ -230,6 +230,13 @@ export default async function setup() {
       await db.query(
         await readFile("supabase/migrations/20261215085133_migrated_media_disposal.sql", "utf8"),
       );
+    // C tests use the final entry point after all of its A/T0 dependencies.
+    await db.query(
+      await readFile(
+        "supabase/migrations/20261217055156_owner_original_retirement_target_drain.sql",
+        "utf8",
+      ),
+    );
   } finally {
     await db.end();
   }
