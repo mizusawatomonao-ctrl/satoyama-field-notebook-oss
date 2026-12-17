@@ -99,8 +99,12 @@ export async function collectInventory(db: Reader) {
       await db.query("SAVEPOINT inventory_read");
       try {
         // jsonb preserves stored timestamp precision, including correction instants.
+        const row =
+          table === "media_creator_attributions" || table === "protected_media_objects"
+            ? "to_jsonb(t)-array['live_media_asset_id','disposal_detached']"
+            : "to_jsonb(t)";
         const result = await db.query(
-          `SELECT to_jsonb(t) AS data FROM ${qualified} t WHERE ${filter}`,
+          `SELECT ${row} AS data FROM ${qualified} t WHERE ${filter}`,
           values,
         );
         const rows = result.rows.map((row) => row.data as Row);
@@ -237,8 +241,10 @@ export async function collectInventory(db: Reader) {
     }
     const keys = await read(
       "protected_media_object_keys",
-      `t.storage_bucket = ANY($1::text[]) OR
-      t.protected_media_object_id IN (SELECT id FROM private.protected_media_objects WHERE media_asset_id = ANY($2::uuid[]))`,
+      `(t.storage_bucket = ANY($1::text[]) OR
+      t.protected_media_object_id IN (SELECT id FROM private.protected_media_objects WHERE media_asset_id = ANY($2::uuid[])))
+      AND NOT EXISTS (SELECT 1 FROM private.protected_media_objects o
+        WHERE o.id=t.protected_media_object_id AND to_jsonb(o)->'disposal_detached'='true'::jsonb)`,
       [storageBuckets, mediaIds],
       ["media_assets"],
     );

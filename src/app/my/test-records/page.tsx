@@ -12,7 +12,7 @@ export default async function TestRecordsPage() {
   return (
     <Page>
       <Link href="/">ホームへ</Link>
-      <h1 className="text-xl font-semibold">自分のテスト記録を整理</h1>
+      <h1 className="text-xl font-semibold">観察記録の整理</h1>
       <TestRecordCleanup withAttachments={observationDeleteEnabled()} />
     </Page>
   );

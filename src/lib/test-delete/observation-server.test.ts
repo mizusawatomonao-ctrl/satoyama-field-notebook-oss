@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({ ui: vi.fn(), verify: vi.fn(), lease: vi.fn() }
 vi.mock("./server", () => ({
   createTestDeleteDb: () => ({
     bundleUi: mocks.ui,
+    mediaDisposalUi: async () => ({ state: "not_found" }),
     photoLease: mocks.lease,
     bundleSteps: () => ({}),
   }),

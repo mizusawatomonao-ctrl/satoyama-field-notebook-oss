@@ -420,7 +420,7 @@ test.describe("observation cleanup candidates", () => {
       [f.user.id, f.actors.creator.participant, observation],
     );
     await login(page, f.user.email);
-    await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+    await page.getByRole("link", { name: "観察記録の整理" }).click();
     await page.getByRole("checkbox", { name: /削除試験の観察1/ }).check();
     await page.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
     await page.getByRole("checkbox", { name: /科学的に採用/ }).check();
@@ -480,7 +480,8 @@ test.describe("observation cleanup candidates", () => {
       const { request_id: requestId, scope_id: scopeId } = admitted[0];
       expect(admitted[0].state).toBe("active");
       expect(response).toEqual({ status: "attachments_done", requestId });
-      await expect(page.getByText("処理中（状態照合のみ）", { exact: true })).toBeVisible();
+      const pending = page.getByRole("region", { name: "処理中・確認が必要な削除" });
+      await expect(pending.getByText("削除を依頼した観察：処理中（状態照合のみ）")).toBeVisible();
 
       const recheck = page.getByRole("button", { name: "一覧・依頼済みの状態を照合する" });
       const checked = waitForAction("observation_inspect");
@@ -498,13 +499,17 @@ test.describe("observation cleanup candidates", () => {
       const fresh = await checked;
       expect(fresh.request().postDataJSON().requestId).toBe(requestId);
       expect(await fresh.json()).toEqual({ status: "attachments_done", requestId });
-      await expect(page.getByText("添付整理完了・観察本文の確認中", { exact: true })).toBeVisible();
-      await expect(page.getByRole("checkbox", { name: /削除試験の観察1/ })).toHaveCount(1);
-      await expect(page.getByText(/削除を依頼した観察/)).toHaveCount(0);
+      await expect(
+        pending.getByText("削除を依頼した観察：添付整理完了・観察本文の確認中"),
+      ).toBeVisible();
+      await expect(page.getByRole("checkbox", { name: /削除試験の観察1/ })).toHaveCount(0);
+      await expect(page.getByText("削除履歴", { exact: true })).toHaveCount(0);
 
       await release();
       await recheck.click();
-      await expect(page.getByText("完了", { exact: true })).toBeVisible();
+      await page.getByText("削除履歴", { exact: true }).click();
+      await expect(page.getByText(/^削除を依頼した観察：完了/)).toBeVisible();
+      await expect(pending).toHaveCount(0);
       expect(await job()).toEqual([{ ...admitted[0], state: "done" }]);
       expect(
         (
@@ -590,7 +595,7 @@ test.describe("observation cleanup candidates", () => {
     try {
       const second = await peer.newPage();
       await login(second, f.user.email);
-      await second.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+      await second.getByRole("link", { name: "観察記録の整理" }).click();
       await second.getByRole("checkbox", { name: /削除試験の観察1/ }).check();
       await expect(second.getByRole("checkbox", { name: /削除試験の観察2/ })).toHaveCount(0);
       await second.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
@@ -641,7 +646,7 @@ test.describe("closed observation cleanup", () => {
       [f.user.id, f.actors.creator.participant, observationId],
     );
     await login(page, f.user.email);
-    await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+    await page.getByRole("link", { name: "観察記録の整理" }).click();
     await page.getByRole("checkbox", { name: /削除試験の観察1/ }).check();
     await page.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
     await page.getByRole("checkbox", { name: /科学的に採用/ }).check();
@@ -677,12 +682,35 @@ test.describe("closed observation cleanup", () => {
 
 test.describe("whole observation owner flow", () => {
   test.use({ bundleEnabled: true });
+  test("stops an observation directly from detail without requesting deletion preview", async ({
+    page,
+  }) => {
+    const f = await seed(2);
+    const actions: string[] = [];
+    await page.route("**/api/test-delete", async (route) => {
+      const input = route.request().postDataJSON();
+      actions.push(input.action);
+      if (input.action === "observation_candidate")
+        return route.fulfill({ json: { status: "candidate", marked: false, stopAvailable: true } });
+      if (input.action === "observation_stop")
+        return route.fulfill({ json: { status: "stopped" } });
+      return route.continue();
+    });
+    await login(page, f.user.email);
+    await page.goto(`/observations/${f.ids[0]}/edit`);
+    await page.getByRole("button", { name: "この観察の削除を停止" }).click();
+    await expect(page.getByText("削除を停止しました。", { exact: true })).toBeVisible();
+    expect(actions.filter((action) => action !== "photo_history")).toEqual([
+      "observation_candidate",
+      "observation_stop",
+    ]);
+  });
   test("shows the authorized list during inspection, keeps other rows on a target hold and clears them on connection loss", async ({
     page,
   }) => {
     const f = await seed(2);
     await login(page, f.user.email);
-    await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+    await page.getByRole("link", { name: "観察記録の整理" }).click();
     await page.getByRole("checkbox", { name: /削除試験の観察1/ }).check();
     await page.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
     await page.getByRole("checkbox", { name: /科学的に採用/ }).check();
@@ -755,7 +783,7 @@ test.describe("whole observation owner flow", () => {
     });
     try {
       await login(page, f.user.email);
-      await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+      await page.getByRole("link", { name: "観察記録の整理" }).click();
       await page.getByRole("checkbox", { name: /削除試験の観察1/ }).check();
       await page.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
       await page.getByRole("checkbox", { name: /科学的に採用/ }).check();
@@ -766,7 +794,8 @@ test.describe("whole observation owner flow", () => {
       );
       await pool.query(`insert into private.${table} values($1,$2)`, [randomUUID(), f.ids[0]]);
       await page.reload();
-      await expect(page.getByRole("checkbox", { name: /削除試験の観察1/ })).toBeDisabled();
+      await expect(page.getByRole("checkbox", { name: /削除試験の観察1/ })).toHaveCount(0);
+      await expect(page.getByText("保留中の観察", { exact: true })).toBeVisible();
       await expect(page.getByRole("checkbox", { name: /削除試験の観察2/ })).toBeEnabled();
       await page.getByRole("checkbox", { name: /削除試験の観察2/ }).check();
       await page.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
@@ -851,7 +880,7 @@ test.describe("whole observation owner flow", () => {
             await expect(page.getByRole("heading", { name: "写真・動画の原本" })).toBeVisible();
             await page.getByRole("button", { name: "この観察を削除", exact: true }).click();
           } else {
-            await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+            await page.getByRole("link", { name: "観察記録の整理" }).click();
             await page.getByRole("checkbox", { name: /削除試験の観察1/ }).check();
             await page.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
           }
@@ -862,9 +891,7 @@ test.describe("whole observation owner flow", () => {
           await expect(confirmation).toContainText("本人が不要と判断した実地の未採用記録");
           await expect(confirmation).toContainText("元に戻せません");
           await expect(confirmation).toContainText(
-            fromDetail
-              ? "端末Vault、写真アプリ、外部に保管した原本は残ります"
-              : "端末の原本・写真・書き出しは残ります",
+            "端末Vault、写真アプリ、外部に保管した原本は残ります",
           );
           expect(confirms).toBe(0);
           expect(
@@ -901,6 +928,7 @@ test.describe("whole observation owner flow", () => {
             allowList = true;
             await page.goto("/my/test-records");
           } else await page.reload();
+          await page.getByText("削除履歴", { exact: true }).click();
           await expect(page.getByText(/削除を依頼した観察：完了（最終確認/)).toBeVisible({
             timeout: 45000,
           });
@@ -947,6 +975,15 @@ test.describe("whole observation owner flow", () => {
   }
 });
 
+async function openObservationFromCleanup(page: Page) {
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
+  const observation = page.getByRole("link", { name: "削除試験の観察1の観察詳細", exact: true });
+  const held = page.getByText("保留中の観察", { exact: true });
+  await expect(observation.or(held).first()).toBeVisible();
+  if (!(await observation.isVisible())) await held.click();
+  await observation.click();
+}
+
 test("photo detail deletes exactly one real Storage photo and restores its operation after reload", async ({
   page,
 }) => {
@@ -961,8 +998,7 @@ test("photo detail deletes exactly one real Storage photo and restores its opera
         deliveryHeaders.set(new URL(request.url()).pathname, request.headers());
     });
     await login(page, f.user.email);
-    await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
-    await page.getByRole("link", { name: /削除試験の観察1/ }).click();
+    await openObservationFromCleanup(page);
     let previews = 0,
       warmed = 0;
     await page.route("**/api/test-delete", async (route) => {
@@ -1095,8 +1131,7 @@ test("photo detail deletes exactly one real Storage photo and restores its opera
 });
 async function openPhotoDetail(page: Page, email: string) {
   await login(page, email);
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
-  await page.getByRole("link", { name: /削除試験の観察1/ }).click();
+  await openObservationFromCleanup(page);
   await page.getByRole("button", { name: "写真1をサーバーから削除", exact: true }).click();
   return page.getByRole("dialog", { name: "写真1枚のサーバー削除を確認" });
 }
@@ -1260,8 +1295,7 @@ async function registerPosterFixture(page: Page, x: Awaited<ReturnType<typeof se
 
 async function openNormalMedia(page: Page, email: string) {
   await login(page, email);
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
-  await page.getByRole("link", { name: /削除試験の観察1/ }).click();
+  await openObservationFromCleanup(page);
   await page.getByRole("combobox", { name: "写真表示モード" }).selectOption("all");
 }
 
@@ -2545,7 +2579,7 @@ test("real UI → Auth/binding → sealed preview → sequential DB jobs, with r
     if (r.url().endsWith("/api/test-delete"))
       installation = r.headers()["x-installation-id"] ?? installation;
   });
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
   await expect(page.getByRole("checkbox", { name: /削除試験の観察1/ })).toBeEnabled();
   const d = (
     await pool.query(
@@ -2671,7 +2705,7 @@ test("different-target tabs retain both request IDs after simultaneous network l
 }) => {
   const f = await seed();
   await login(page, f.user.email);
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
   const firstTarget = page.getByRole("checkbox", { name: /削除試験の観察1/ });
   await expect(firstTarget).toBeEnabled();
   const other = await context.newPage();
@@ -2684,9 +2718,11 @@ test("different-target tabs retain both request IDs after simultaneous network l
   // lists before previewing; overlapping NOWAIT checks can make a list
   // unavailable or its targets ineligible until the next read.
   await Promise.all(
-    targets.map(({ tab }) =>
-      expect(tab.getByRole("status")).toHaveText(/^(対象を選び|現在一覧を確認できません)/),
-    ),
+    targets.map(({ tab, target }) => {
+      const held = tab.getByText("保留中の観察", { exact: true });
+      const unavailable = tab.getByRole("status").filter({ hasText: /^現在一覧を確認できません/ });
+      return expect(target.or(held).or(unavailable).first()).toBeVisible();
+    }),
   );
   for (const { tab, target } of targets) {
     if (!(await target.count()) || !(await target.isEnabled()))
@@ -2781,7 +2817,7 @@ test("ended/archived self record remains deletable after contributor removal, wi
     if (r.url().endsWith("/api/test-delete"))
       authorization = r.headers().authorization ?? authorization;
   });
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
   await expect(page.getByRole("checkbox", { name: /削除試験の観察1/ })).toBeEnabled();
   const ordinary = await page.request.get(
     `${SUPABASE_URL}/rest/v1/observations?select=id&id=eq.${f.ids[0]}`,
@@ -2823,11 +2859,14 @@ test("load more reaches eligible records behind twenty ineligible records and se
     db.release();
   }
   await login(page, f.user.email);
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
-  await expect(page.getByRole("checkbox")).toHaveCount(20);
-  await expect(page.getByRole("button", { name: "表示中の削除候補をすべて選択" })).toBeDisabled();
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
+  await expect(page.getByText("表示中の記録には削除候補がありません。")).toBeVisible();
+  await expect(page.getByRole("checkbox")).toHaveCount(0);
+  await expect(page.getByText("削除不可の試験20", { exact: true })).toBeHidden();
+  await page.getByText("保留中の観察", { exact: true }).click();
+  await expect(page.getByText("削除不可の試験20", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "さらに読み込む", exact: true }).click();
-  await expect(page.getByRole("checkbox")).toHaveCount(23);
+  await expect(page.getByRole("checkbox")).toHaveCount(2);
   await expect(page.getByRole("checkbox", { name: /削除試験の観察1/ })).toBeEnabled();
   await page.getByRole("button", { name: "表示中の削除候補をすべて選択" }).click();
   await page.getByRole("button", { name: "選択した2件の削除内容を確認" }).click();
@@ -2852,8 +2891,9 @@ test("older deleted jobs survive local state loss and are recovered with a separ
   page.on("request", (r) => {
     if (r.url().endsWith("/api/test-delete")) headers = r.headers();
   });
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
-  await expect(page.getByRole("checkbox")).toHaveCount(20);
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
+  await page.getByRole("button", { name: "さらに読み込む", exact: true }).click();
+  await expect(page.getByRole("checkbox")).toHaveCount(21);
   const ownerHeaders = Object.fromEntries(
     Object.entries(headers).filter(([key]) =>
       ["authorization", "x-installation-id", "x-auth-context-id"].includes(key),
@@ -2879,6 +2919,8 @@ test("older deleted jobs survive local state loss and are recovered with a separ
     await route.continue();
   });
   await page.reload();
+  await expect(page.getByRole("list", { name: "削除依頼の履歴" })).toBeHidden();
+  await page.getByText("削除履歴", { exact: true }).click();
   await expect(page.getByText("削除を依頼した観察：完了")).toHaveCount(20);
   await page.getByRole("button", { name: "以前の削除依頼をさらに読み込む" }).click();
   await expect(page.getByText("削除を依頼した観察：完了")).toHaveCount(21);
@@ -2888,7 +2930,7 @@ test("older deleted jobs survive local state loss and are recovered with a separ
 test("lost HTTP result is never resent; reload uses only limited inspect", async ({ page }) => {
   const f = await seed();
   await login(page, f.user.email);
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
   await page.getByRole("checkbox", { name: /削除試験の観察1/ }).check();
   await page.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
   let confirmations = 0;
@@ -2922,7 +2964,7 @@ test("lost HTTP result is never resent; reload uses only limited inspect", async
 test("changed review requires re-confirmation and creates no job", async ({ page }) => {
   const f = await seed();
   await login(page, f.user.email);
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
   await page.getByRole("checkbox", { name: /削除試験の観察1/ }).check();
   await page.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
   await expect(page.getByLabel("削除内容の確認")).toBeVisible();
@@ -2946,7 +2988,7 @@ test("a second target changing during the batch leaves the first independent job
 }) => {
   const f = await seed();
   await login(page, f.user.email);
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
   await page.getByRole("button", { name: "表示中の削除候補をすべて選択" }).click();
   await page.getByRole("button", { name: "選択した2件の削除内容を確認" }).click();
   let confirmations = 0;
@@ -2993,7 +3035,7 @@ test("parallel tabs keep one receipt and submit one single-target job", async ({
 }) => {
   const f = await seed();
   await login(page, f.user.email);
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
   // Settle initial lists before exercising concurrent confirmation: list and
   // preview share NOWAIT validation locks on the same observation.
   await expect(page.getByRole("checkbox", { name: /削除試験の観察1/ })).toBeEnabled();
@@ -3031,7 +3073,7 @@ test("Account switch hides earlier names and jobs; another valid Account cannot 
 }) => {
   const f = await seed();
   await login(page, f.user.email);
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
   await page.getByRole("checkbox", { name: /削除試験の観察1/ }).check();
   await page.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
   await page.getByRole("button", { name: "確認した内容で削除する" }).click();
@@ -3051,7 +3093,7 @@ test("Account switch hides earlier names and jobs; another valid Account cannot 
   page.on("request", (r) => {
     if (r.url().endsWith("/api/test-delete")) headers = r.headers();
   });
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
   await expect(page.getByRole("status")).toContainText("表示できる本人の記録はありません");
   await expect(page.getByText(/削除試験の観察/)).toHaveCount(0);
   await expect(page.getByText(/削除を依頼した観察/)).toHaveCount(0);
@@ -3087,7 +3129,7 @@ test("revoked Auth cannot refresh job details and clears the previously displaye
 }) => {
   const f = await seed();
   await login(page, f.user.email);
-  await page.getByRole("link", { name: "自分のテスト記録を整理" }).click();
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
   await page.getByRole("checkbox", { name: /削除試験の観察1/ }).check();
   await page.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
   await page.getByRole("button", { name: "確認した内容で削除する" }).click();

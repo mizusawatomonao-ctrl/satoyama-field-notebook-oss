@@ -7,6 +7,7 @@ const proof = z
   .object({
     observationId: z.uuid(),
     requestId: z.uuid(),
+    mediaId: z.uuid().optional(),
     scopeId: z.uuid(),
     subject: z.uuid(),
     binding: z.string(),
@@ -29,13 +30,22 @@ export function createPreviewSeal(
   databaseUrl: string,
   ownerObservation = false,
   migratedObservation = false,
+  mediaDisposal = false,
 ) {
-  const domain = migratedObservation
-    ? "satoyama/test-delete/migrated-observation-preview/v3"
-    : ownerObservation
-      ? "satoyama/test-delete/owner-observation-preview/v2"
-      : "satoyama/test-delete/preview/v1";
-  const prefix = migratedObservation ? "m1." : ownerObservation ? "v2." : "";
+  const domain = mediaDisposal
+    ? "satoyama/test-delete/media-disposal-preview/v4"
+    : migratedObservation
+      ? "satoyama/test-delete/migrated-observation-preview/v3"
+      : ownerObservation
+        ? "satoyama/test-delete/owner-observation-preview/v2"
+        : "satoyama/test-delete/preview/v1";
+  const prefix = mediaDisposal
+    ? "d4."
+    : migratedObservation
+      ? "m1."
+      : ownerObservation
+        ? "v2."
+        : "";
   const password = decodeURIComponent(new URL(databaseUrl).password);
   if (password.length < 32) throw new Error("test_delete_unavailable");
   const key = Buffer.from(hkdfSync("sha256", password, domain, "aes-256-gcm", 32));
@@ -50,6 +60,8 @@ export function createPreviewSeal(
       const value = proof.parse({
         observationId,
         requestId,
+        ...(mediaDisposal &&
+          typeof manifest.media_id === "string" && { mediaId: manifest.media_id }),
         scopeId: manifest.scope_id,
         subject: identity.subject,
         binding: identity.binding,

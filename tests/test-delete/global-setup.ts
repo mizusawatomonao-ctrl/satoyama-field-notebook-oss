@@ -213,6 +213,23 @@ export default async function setup() {
     ])
       if (!(await db.query("select to_regclass($1) t", [relation])).rows[0].t)
         await db.query(await readFile(`supabase/migrations/${file}`, "utf8"));
+    if (
+      !(
+        await db.query(
+          "select to_regprocedure('private.test_delete_bundle_ui_before_display(uuid,timestamptz,jsonb,uuid,text,uuid,uuid,jsonb)') t",
+        )
+      ).rows[0].t
+    )
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261215084555_observation_cleanup_display.sql",
+          "utf8",
+        ),
+      );
+    if (!(await db.query("select to_regclass('private.media_disposal_claims') t")).rows[0].t)
+      await db.query(
+        await readFile("supabase/migrations/20261215085133_migrated_media_disposal.sql", "utf8"),
+      );
   } finally {
     await db.end();
   }

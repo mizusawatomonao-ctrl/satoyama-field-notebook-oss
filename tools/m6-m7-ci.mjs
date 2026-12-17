@@ -219,6 +219,10 @@ async function main() {
     };
     stage = "M6/M7 integration";
     await runTests("m6m7", 17, ["tests/m6m7/cutover.test.ts"], { M6_M7_RUNTIME_FILE: runtimeFile });
+    stage = "media disposal exact Storage and fixed DB closure";
+    await runTests("media-disposal", 3, ["tests/m6m7/media-disposal.test.ts"], {
+      M6_M7_RUNTIME_FILE: runtimeFile,
+    });
     success = true;
   } catch {
     console.error(`M6/M7 CI FAILED during ${stage}; private child output withheld`);

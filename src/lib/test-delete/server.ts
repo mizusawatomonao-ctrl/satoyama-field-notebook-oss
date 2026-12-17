@@ -161,13 +161,74 @@ export function createTestDeleteDb(config: ClientConfig) {
     },
     candidate(identity: UploadIdentity, observationId: string, marked: boolean | undefined) {
       if (identity.anonymous || !identity.authSessionId) throw new Error("test_delete_unavailable");
+      if (marked === undefined)
+        return transaction(
+          "select private.test_delete_candidate_for_display($1,$2,$3,$4,$5) payload",
+          [
+            identity.subject,
+            identity.expiresAt,
+            identity.binding,
+            identity.authSessionId,
+            observationId,
+          ],
+        );
       return transaction("select private.test_delete_candidate($1,$2,$3,$4,$5,$6) payload", [
         identity.subject,
         identity.expiresAt,
         identity.binding,
         identity.authSessionId,
         observationId,
-        marked ?? null,
+        marked,
+      ]);
+    },
+    mediaDisposalUi(
+      identity: UploadIdentity,
+      action: "preview" | "confirm" | "inspect",
+      observationId: string,
+      mediaId: string | null,
+      requestId: string,
+      input: unknown = null,
+    ) {
+      if (identity.anonymous || !identity.authSessionId) throw new Error("test_delete_unavailable");
+      return transaction("select private.media_disposal_ui($1,$2,$3,$4,$5,$6,$7,$8,$9) payload", [
+        identity.subject,
+        identity.expiresAt,
+        identity.binding,
+        identity.authSessionId,
+        action,
+        observationId,
+        mediaId,
+        requestId,
+        input,
+      ]);
+    },
+    stopDisposal(identity: UploadIdentity, observationId: string) {
+      if (identity.anonymous || !identity.authSessionId) throw new Error("test_delete_unavailable");
+      return transaction("select private.media_disposal_stop($1,$2,$3,$4,$5) payload", [
+        identity.subject,
+        identity.expiresAt,
+        identity.binding,
+        identity.authSessionId,
+        observationId,
+      ]);
+    },
+    mediaDisposalStep(
+      identity: UploadIdentity,
+      parent: string,
+      action: "read" | "begin" | "absent" | "claim" | "finalize",
+      child: string | null = null,
+      input: unknown = null,
+    ) {
+      if (identity.anonymous || !identity.authSessionId) throw new Error("test_delete_unavailable");
+      return transaction("select private.media_disposal_step($1,$2,$3,$4,$5,$6,$7,$8) payload", [
+        identity.subject,
+        identity.expiresAt,
+        identity.binding,
+        identity.authSessionId,
+        parent,
+        action,
+        child,
+        input,
       ]);
     },
     bundleInternal(jobId: string, action: "read" | "begin_delete" | "finalize") {

@@ -6,6 +6,8 @@ export const TEST_DELETE_REPLAY_MESSAGE =
   "このサーバーIDへ再同期できません。端末の原本と書き出しを保全してください。";
 
 const id = z.uuid();
+export const confirmationVersionSchema = z.union([z.literal(1), z.literal(2), z.literal(3)]);
+export type ConfirmationVersion = z.infer<typeof confirmationVersionSchema>;
 export const deleteCursorSchema = z
   .object({ at: z.iso.datetime({ offset: true }), id, active: z.boolean().optional() })
   .strict();
@@ -26,13 +28,15 @@ export const deleteInput = z.discriminatedUnion("action", [
 export type DeleteInput = z.infer<typeof deleteInput>;
 export const observationDeleteInput = z.union([
   deleteInput,
+  z.strictObject({ action: z.literal("preview"), observationId: id, requestId: id, mediaId: id }),
   z.strictObject({
     action: z.literal("confirm"),
     token: z.string().min(1).max(4096),
     observationId: id,
     requestId: id,
-    confirmationVersion: z.union([z.literal(1), z.literal(2)]),
+    confirmationVersion: confirmationVersionSchema,
     confirmed: z.literal(true),
+    mediaId: id.optional(),
   }),
   z.strictObject({
     action: z.literal("candidate"),
@@ -45,7 +49,9 @@ export const observationDeleteInput = z.union([
     observationId: id,
     requestId: id,
     statusOnly: z.literal(true),
+    mediaId: id.optional(),
   }),
+  z.strictObject({ action: z.literal("inspect"), observationId: id, requestId: id, mediaId: id }),
 ]);
 export type ObservationDeleteInput = z.infer<typeof observationDeleteInput>;
 export const summarySchema = z
@@ -55,6 +61,15 @@ export const summarySchema = z
     observedAt: z.string().nullable(),
     notes: z.string().nullable().optional(),
     locationLabel: z.string().nullable().optional(),
+    disposal: z
+      .strictObject({
+        originals: z.number().int().nonnegative(),
+        retired: z.number().int().nonnegative(),
+        displays: z.number().int().nonnegative(),
+        migrationEvidence: z.boolean(),
+        wholeObservation: z.boolean(),
+      })
+      .optional(),
     attachments: z
       .strictObject({
         photos: z.number().int().nonnegative(),
@@ -71,6 +86,7 @@ export const jobSchema = z
   .object({
     observationId: id,
     requestId: id,
+    mediaId: id.optional(),
     status: z.enum(["done", "processing", "attachments_done", "needs_check"]),
     checkedAt: z.string().optional(),
     lastConfirmedAt: z.string().optional(),
@@ -79,6 +95,12 @@ export const jobSchema = z
 export const cleanupItemSchema = summarySchema.extend({
   eligible: z.boolean(),
   marked: z.boolean().optional(),
+  mediaCounts: z
+    .strictObject({
+      photos: z.number().int().nonnegative(),
+      videos: z.number().int().nonnegative(),
+    })
+    .optional(),
   holdReason: z
     .enum([
       "existing_request",
@@ -104,10 +126,14 @@ export const deleteOutput = z.discriminatedUnion("status", [
       status: z.literal("preview"),
       summary: summarySchema,
       token: z.string(),
-      confirmationVersion: z.union([z.literal(1), z.literal(2)]).optional(),
+      confirmationVersion: confirmationVersionSchema.optional(),
     })
     .strict(),
-  z.strictObject({ status: z.literal("candidate"), marked: z.boolean() }),
+  z.strictObject({
+    status: z.literal("candidate"),
+    marked: z.boolean(),
+    stopAvailable: z.literal(true).optional(),
+  }),
   z.strictObject({ status: z.literal("stopped") }),
   z
     .object({

@@ -1,10 +1,20 @@
 import "server-only";
 import { z } from "zod";
 
+const types = [
+  "migrated_empty_observation",
+  "migrated_media",
+  "mixed_observation",
+  "retired_preview",
+] as const;
 const authority = z.strictObject({
   version: z.literal(1),
   generation: z.string().regex(/^[1-9][0-9]{0,18}$/),
-  types: z.tuple([z.literal("migrated_empty_observation")]),
+  types: z
+    .array(z.enum(types))
+    .min(1)
+    .max(types.length)
+    .refine((values) => values.every((value, index) => index === 0 || values[index - 1] < value)),
 });
 
 export function readDisposalAuthority(value: string | undefined) {

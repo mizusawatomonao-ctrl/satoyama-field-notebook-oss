@@ -6,7 +6,10 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 vi.mock("server-only", () => ({}));
 import { createTestDeleteDb } from "../../src/lib/test-delete/server";
 import { reconcilePhoto } from "../../src/lib/test-delete/photo-server";
-import { reconcileObservation } from "../../src/lib/test-delete/observation-server";
+import {
+  createOwnerObservationDeleteServer,
+  reconcileObservation,
+} from "../../src/lib/test-delete/observation-server";
 import { nativeVideo } from "../fixtures/native-video";
 import { createPhotoStorage } from "../../src/lib/test-delete/photo-storage";
 import { createUploadIdentityVerifier } from "../../src/lib/media/native-v2/identity";
@@ -307,6 +310,258 @@ describe.skipIf(!STACK_AVAILABLE)("C uses the official Storage API on the exact 
     );
     return receipt.rows;
   }
+
+  it("disposes a native retired attachment, then uses its typed history in a mixed observation", async () => {
+    const x = await fixture(true, false);
+    const operation = randomUUID();
+    const approval = "ac".repeat(32);
+    const subject = x.identity.subject;
+    const actor = x.f.actors.creator.participant;
+    const signal = () => AbortSignal.timeout(30_000);
+    const target = { observationId: x.f.observation, requestId: randomUUID() };
+    let generation: string | undefined;
+    const ownedMedia: string[] = [];
+    try {
+      const selected = await x.add();
+      const other = await x.add();
+      ownedMedia.push(selected.mediaId, other.mediaId);
+      expect((await x.generate(selected.mediaId)).status).toBe(204);
+      expect((await x.generate(other.mediaId)).status).toBe(204);
+      const setup = await admin.connect();
+      try {
+        await setup.query("begin; set local session_replication_role='replica'");
+        await setup.query(
+          "delete from public.session_memberships where survey_id=$1 and participant_id<>$2",
+          [x.f.survey, actor],
+        );
+        await setup.query(
+          `update private.media_upload_reservations set created_at=now()-interval '2 hours',
+          expires_at=now()-interval '1 hour' where id=any($1::uuid[])`,
+          [[selected.r.id, other.r.id]],
+        );
+        await setup.query("commit");
+      } finally {
+        await setup.query("rollback");
+        setup.release();
+      }
+      await admin.query(
+        "insert into private.original_retirement_control(subject,admit_until,delete_until) values($1,now()+interval '1 hour',now()+interval '1 hour')",
+        [subject],
+      );
+      const workflow = createRetirementWorkflow({
+        entry: (action, item, input) =>
+          x.db.retireOriginal(x.identity, action, item.survey, item.id, item.operation, input),
+        storage: createRetirementStorage(SUPABASE_URL, x.key),
+        external: (row) => externalProof(x.bytes, row),
+      });
+      const planned = await workflow.plan(
+        {
+          id: selected.mediaId,
+          survey: x.f.survey,
+          observation: x.f.observation,
+          operation,
+          lineage: "native",
+          mime: "image/png",
+          sha256: digest(x.bytes),
+          size: x.bytes.length,
+          fingerprint: null,
+          checks: { external: false, display: false, metadata: false },
+          hold: null,
+        },
+        signal(),
+      );
+      expect(planned.hold).toBeNull();
+      expect(await workflow.process("stage", planned, approval, signal())).toMatchObject({
+        state: "retirement_pending",
+        hold: null,
+      });
+      await admin.query(
+        "update private.original_retirements set started_at=now()-interval '6 minutes' where id=$1",
+        [operation],
+      );
+      expect(await recordDrainBatch([operation], approval, "fixture original only")).toHaveLength(
+        1,
+      );
+      expect(await workflow.process("execute", planned, approval, signal())).toMatchObject({
+        state: "server_original_retired",
+        hold: null,
+      });
+      await admin.query("select private.test_delete_manage_owner_account($1,$2,true)", [
+        subject,
+        actor,
+      ]);
+      const types = ["mixed_observation", "retired_preview"];
+      generation = (
+        await admin.query(
+          `select private.disposal_configure(generation,$2,$1)::text generation
+        from private.disposal_authority`,
+          [new URL(x.config.connectionString).username, types],
+        )
+      ).rows[0].generation;
+      const run = createOwnerObservationDeleteServer(
+        {
+          TEST_DELETE_UI_ENABLED: "true",
+          TEST_DELETE_NO_MEDIA_ENABLED: "true",
+          TEST_DELETE_OBSERVATION_ENABLED: "true",
+          TEST_DELETE_OWNER_OBSERVATION_ADMISSION_ENABLED: "true",
+          TEST_DELETE_DATABASE_URL: x.config.connectionString,
+          TEST_DELETE_DISPOSAL_AUTHORITY: JSON.stringify({ version: 1, generation, types }),
+          NEXT_PUBLIC_SUPABASE_URL: SUPABASE_URL,
+          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: SUPABASE_ANON_KEY,
+          NATIVE_MEDIA_UPLOAD_STORAGE_KEY: x.key,
+        },
+        x.db,
+      );
+      const request = () => new Request("http://local/disposal", { headers: x.headers });
+      const gallery = await admin.connect();
+      try {
+        await gallery.query("begin");
+        await gallery.query("select 1 from public.observations where id=$1 for share", [
+          target.observationId,
+        ]);
+        expect(await x.db.candidate(x.identity, target.observationId, undefined)).toMatchObject({
+          status: "candidate",
+          stopAvailable: true,
+        });
+        await expect(x.db.candidate(x.identity, target.observationId, true)).rejects.toThrow(
+          "test_delete_unavailable",
+        );
+      } finally {
+        await gallery.query("rollback");
+        gallery.release();
+      }
+      const attachment = { ...target, mediaId: selected.mediaId };
+      expect(await run(request(), { action: "preview", ...attachment })).toEqual({
+        status: "needs_check",
+      });
+      await admin.query(
+        `insert into private.media_disposal_drain_receipts
+        values('v2-media',$1,private.media_disposal_catalog('v2-media',$1),$2,0,clock_timestamp(),
+          clock_timestamp()+interval '5 minutes','fixture completed thumbnail POST')`,
+        [selected.thumbnail, operation],
+      );
+      const preview = await run(request(), { action: "preview", ...attachment });
+      expect(preview).toMatchObject({
+        status: "preview",
+        summary: { disposal: { originals: 0, retired: 1, displays: 1 } },
+      });
+      if (preview.status !== "preview") throw new Error("native C display preview refused");
+      expect(
+        await run(request(), {
+          action: "confirm",
+          ...attachment,
+          token: preview.token,
+          confirmationVersion: 3,
+          confirmed: true,
+        }),
+      ).toMatchObject({ status: "done", requestId: target.requestId });
+      const storage = x.server.storage.from("v2-media");
+      expect((await storage.download(selected.thumbnail)).error).not.toBeNull();
+      expect((await storage.download(other.r.storage_path)).error).toBeNull();
+      expect(
+        (
+          await admin.query("select 1 from private.media_disposal_claims where path=$1", [
+            selected.r.storage_path,
+          ])
+        ).rowCount,
+      ).toBe(0);
+      expect(
+        (
+          await admin.query(
+            "select live_media_id,live_observation_id from private.original_retirements where id=$1",
+            [operation],
+          )
+        ).rows,
+      ).toEqual([{ live_media_id: null, live_observation_id: target.observationId }]);
+      const whole = { observationId: target.observationId, requestId: randomUUID() };
+      expect(await run(request(), { action: "preview", ...whole })).toEqual({
+        status: "needs_check",
+      });
+      await admin.query(
+        `insert into private.media_disposal_drain_receipts
+        select 'v2-media',p,private.media_disposal_catalog('v2-media',p),$2,0,clock_timestamp(),
+          clock_timestamp()+interval '5 minutes','fixture finalized upload and completed thumbnail POST'
+        from unnest($1::text[]) p`,
+        [[other.r.storage_path, other.thumbnail], other.ref.operationId],
+      );
+      const mixed = await run(request(), { action: "preview", ...whole });
+      expect(mixed).toMatchObject({
+        status: "preview",
+        summary: { disposal: { originals: 1, displays: 1, wholeObservation: true } },
+      });
+      if (mixed.status !== "preview") throw new Error("native mixed preview refused");
+      expect(
+        await run(request(), {
+          action: "confirm",
+          ...whole,
+          token: mixed.token,
+          confirmationVersion: 3,
+          confirmed: true,
+        }),
+      ).toMatchObject({ status: "done", requestId: whole.requestId });
+      expect((await storage.download(other.r.storage_path)).error).not.toBeNull();
+      expect(
+        (
+          await admin.query("select id from public.observations where id=$1", [
+            target.observationId,
+          ])
+        ).rowCount,
+      ).toBe(0);
+      expect(
+        (
+          await admin.query(
+            "select live_media_id,live_observation_id from private.original_retirements where id=$1",
+            [operation],
+          )
+        ).rows,
+      ).toEqual([{ live_media_id: null, live_observation_id: null }]);
+      expect(
+        (
+          await admin.query(
+            "select live_observation_id from private.media_upload_reservations where id=any($1::uuid[])",
+            [[selected.r.id, other.r.id]],
+          )
+        ).rows,
+      ).toEqual([{ live_observation_id: null }, { live_observation_id: null }]);
+    } finally {
+      if (generation)
+        await admin.query("select private.disposal_configure($1,'{}',null)", [generation]);
+      const cleanup = await admin.connect();
+      try {
+        await cleanup.query("begin; set local session_replication_role='replica'");
+        await cleanup.query(
+          `delete from private.media_disposal_claims where job_id in
+          (select id from private.test_delete_jobs where auth_subject=$1)`,
+          [subject],
+        );
+        await cleanup.query(
+          `delete from private.media_disposal_tombstones where job_id in
+          (select id from private.test_delete_jobs where auth_subject=$1)`,
+          [subject],
+        );
+        await cleanup.query(
+          `delete from private.media_disposal_drain_receipts where operation_id=$1
+          or operation_id in (select operation_id from private.media_upload_reservations where auth_subject=$2)`,
+          [operation, subject],
+        );
+        await cleanup.query(
+          `delete from private.protected_media_object_keys where protected_media_object_id in
+          (select id from private.protected_media_objects where disposal_detached and media_asset_id=any($1::uuid[]))`,
+          [ownedMedia],
+        );
+        await cleanup.query(
+          "delete from private.protected_media_objects where disposal_detached and media_asset_id=any($1::uuid[])",
+          [ownedMedia],
+        );
+        await cleanup.query("commit");
+      } finally {
+        await cleanup.query("rollback");
+        cleanup.release();
+      }
+      await removeRetirementFixture(subject, operation);
+      await x.close();
+    }
+  });
 
   it("plans a sealed legacy original with both windows closed and preserves its ICC preview on retirement", async () => {
     const x = await fixture();

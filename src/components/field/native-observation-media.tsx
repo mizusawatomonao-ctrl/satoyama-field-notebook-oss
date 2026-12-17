@@ -46,6 +46,7 @@ type Props = {
   deliveryEnabled: boolean;
   showThumbnails?: boolean;
   photoDeleteEnabled?: boolean;
+  retiredAttachmentDeleteEnabled?: boolean;
   generateThumbnail?: boolean;
   ownerMedia?: { account: string; survey: string };
 };
@@ -83,6 +84,7 @@ function BoundMedia({
   showThumbnails = false,
   photoDeleteEnabled = false,
   generateThumbnail = false,
+  retiredAttachmentDeleteEnabled = false,
   namespace: initialNamespace,
   active,
   ownerMedia,
@@ -339,7 +341,15 @@ function BoundMedia({
         <OwnerObservationGallery
           key={`${revision}:${token?.generation}`}
           {...ownerMedia}
-          {...{ namespace, observationId, showThumbnails, generateThumbnail, photoDeleteEnabled }}
+          {...{
+            namespace,
+            observationId,
+            timeZone,
+            showThumbnails,
+            generateThumbnail,
+            photoDeleteEnabled,
+            retiredAttachmentDeleteEnabled,
+          }}
         />
       ) : (
         <>
