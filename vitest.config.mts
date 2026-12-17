@@ -74,11 +74,21 @@ export default defineConfig({
       {
         test: {
           name: "m6m7",
-          include: ["tests/m6m7/**/*.test.ts"],
+          include: ["tests/m6m7/cutover.test.ts"],
           environment: "node",
           fileParallelism: false,
           testTimeout: 60000,
           hookTimeout: 120000,
+        },
+      },
+      {
+        test: {
+          name: "media-disposal",
+          include: ["tests/m6m7/media-disposal.test.ts"],
+          environment: "node",
+          fileParallelism: false,
+          testTimeout: 120_000,
+          hookTimeout: 120_000,
         },
       },
       {

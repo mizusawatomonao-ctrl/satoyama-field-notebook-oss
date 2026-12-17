@@ -16,6 +16,7 @@ import {
 } from "@/lib/test-delete/browser";
 import type {
   CleanupItem,
+  ConfirmationVersion,
   DeleteCursor,
   DeleteJob,
   DeleteSummary,
@@ -31,8 +32,9 @@ const labels = {
 const holdReasons = {
   existing_request: "受付済みです。依頼の状態を照合してください。",
   preview_only: "閲覧用画像だけが同期された観察は現在削除を保留しています。",
-  original_retirement: "サーバー原本を退役中または退役済みの観察は現在削除を保留しています。",
-  migration_protected: "移行・保存の保護がある観察は現在削除を保留しています。",
+  original_retirement:
+    "サーバー原本の整理に関する確認が必要です。写真や動画は添付として残っています。",
+  migration_protected: "この観察に必要な保存条件を確認できません。",
   eligibility_unconfirmed: "本人の削除許可または記録の保護条件を確認できません。",
 };
 const identityUnavailable =
@@ -49,11 +51,34 @@ function observedAt(value: string | null) {
       }).format(new Date(value))
     : "日時未入力";
 }
+function ObservationSummary({ item }: { item: CleanupItem }) {
+  return (
+    <>
+      <span className="block break-words font-medium">{item.name}</span>
+      <span className="block text-sm">{observedAt(item.observedAt)}</span>
+      {item.locationLabel ? <span className="block text-sm">{item.locationLabel}</span> : null}
+      {item.mediaCounts ? (
+        <span className="block text-sm">
+          写真 {item.mediaCounts.photos}件・動画 {item.mediaCounts.videos}件
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+function ObservationDetailLink({ item }: { item: CleanupItem }) {
+  return (
+    <Link href={`/observations/${item.observationId}/edit`} className="text-accent underline">
+      {item.name}の観察詳細
+    </Link>
+  );
+}
+
 function CleanupJobStatus({ job, history = false }: { job: DeleteJob; history?: boolean }) {
   return (
     <>
       <p>
-        {history ? "削除を依頼した観察：" : ""}
+        {history ? (job.mediaId ? "削除を依頼した添付：" : "削除を依頼した観察：") : ""}
         {labels[job.status]}
         {history && job.status === "done" && job.checkedAt
           ? `（最終確認：${observedAt(job.checkedAt)}）`
@@ -101,7 +126,11 @@ function CleanupBody({
   const [nextJobsCursor, setNextJobsCursor] = useState<DeleteCursor | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [previews, setPreviews] = useState<
-    (DeleteSummary & { token: string; requestId: string; confirmationVersion?: 1 | 2 })[]
+    (DeleteSummary & {
+      token: string;
+      requestId: string;
+      confirmationVersion?: ConfirmationVersion;
+    })[]
   >([]);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -172,9 +201,7 @@ function CleanupBody({
       setPreviews([]);
       setConfirmed(false);
       setMessage(
-        result.items.length || result.jobs.length
-          ? "対象を選び、削除内容を確認してください。"
-          : "表示できる本人の記録はありません。",
+        result.items.length || result.jobs.length ? "" : "表示できる本人の記録はありません。",
       );
       try {
         await inspect(signal, result.jobs, true);
@@ -240,8 +267,8 @@ function CleanupBody({
     let held = 0;
     for (const { observationId } of selectedCandidates) {
       const requestId =
-        receipts(namespace).find((r) => r.observationId === observationId)?.requestId ??
-        crypto.randomUUID();
+        receipts(namespace).find((r) => r.observationId === observationId && !r.mediaId)
+          ?.requestId ?? crypto.randomUUID();
       const result = await call(namespace, signal, {
         action: "preview",
         observationId,
@@ -327,25 +354,15 @@ function CleanupBody({
             : "確認が必要です。削除を再送せず、状態を照合してください。",
     );
   }
-  const primaryJob = new Map<string, DeleteJob>();
-  for (const job of jobs)
-    if (!primaryJob.has(job.observationId)) primaryJob.set(job.observationId, job);
-  const selectable = items.filter((item) => item.eligible && !primaryJob.has(item.observationId));
+  const requested = new Set(jobs.filter((job) => !job.mediaId).map((job) => job.observationId));
+  const selectable = items.filter((item) => item.eligible && !requested.has(item.observationId));
+  const held = items.filter((item) => !item.eligible && !requested.has(item.observationId));
   const selectedCandidates = selectable.filter((item) => selected.includes(item.observationId));
-  const visibleRequests = new Set(
-    (previews.length ? [] : items).map(
-      ({ observationId }) => primaryJob.get(observationId)?.requestId,
-    ),
-  );
+  const pendingJobs = jobs.filter((job) => job.status !== "done");
+  const history = jobs.filter((job) => job.status === "done");
   return (
     <section className="space-y-4">
-      <p>観察詳細で指定した整理候補と、事前に範囲を確認した調査の観察を表示します。</p>
-      <p>
-        {withAttachments
-          ? "選択した観察の本文・専有の写真と動画・派生画像をまとめて削除します。帰属や保護を確認できない記録は保留します。"
-          : "この一覧の観察一式削除は、写真・動画・アップロード予約履歴のない記録が対象です。"}
-        端末の撮影原本・写真アプリ・書き出し済みファイルは保持します。
-      </p>
+      <p>観察詳細で「整理候補にする」を選ぶと、この画面で削除内容を確認できます。</p>
       <p role="status" aria-live="polite">
         {message}
       </p>
@@ -356,9 +373,7 @@ function CleanupBody({
           className="space-y-3 rounded border p-4"
           aria-label="削除内容の確認"
         >
-          <h2 className="font-semibold">
-            {withAttachments ? "サーバーの観察を削除" : "サーバーのテスト記録を削除"}
-          </h2>
+          <h2 className="font-semibold">サーバーの観察を削除</h2>
           <ul>
             {previews.map((p) => (
               <li key={p.observationId} className="my-3 space-y-1 break-words">
@@ -367,20 +382,25 @@ function CleanupBody({
                   <>
                     <p className="whitespace-pre-wrap">{p.notes || "本文メモなし"}</p>
                     <p>
-                      写真 {p.attachments?.photos ?? 0}件・動画 {p.attachments?.videos ?? 0}件 ／
-                      原本 {p.attachments?.bytes ?? 0}バイト
+                      写真 {p.attachments?.photos ?? 0}件・動画 {p.attachments?.videos ?? 0}件
                     </p>
                     {p.locationLabel ? <p>{p.locationLabel}</p> : null}
-                    {p.confirmationVersion === 2 ? (
-                      <p>移行時・現在とも写真と動画は0件です。元の移行記録は保持します。</p>
-                    ) : (
+                    {p.disposal ? (
                       <p>
-                        専有の縮小画像・動画代表画像は最大{p.attachments?.derivatives ?? 0}
-                        件、本人修正履歴 {p.attachments?.history ?? 0}件、サーバー受領記録{" "}
-                        {(p.attachments?.photos ?? 0) + (p.attachments?.videos ?? 0)}
-                        件、本人配信記録 {p.attachments?.delivery ?? 0}件も削除範囲です。
+                        サーバー原本 {p.disposal.originals}件、表示用画像 {p.disposal.displays}
+                        件を削除します。
+                        {p.disposal.retired
+                          ? ` 原本を退役済みの添付 ${p.disposal.retired}件も整理します。`
+                          : ""}
+                        {p.disposal.migrationEvidence ? " 元の移行記録は残ります。" : ""}
                       </p>
-                    )}
+                    ) : p.confirmationVersion === 2 ? (
+                      <p>元の移行記録は残ります。</p>
+                    ) : p.attachments ? (
+                      <p>
+                        サーバー原本と表示用画像（最大{p.attachments.derivatives}件）も削除します。
+                      </p>
+                    ) : null}
                   </>
                 ) : null}
               </li>
@@ -394,7 +414,7 @@ function CleanupBody({
           <p>
             選択した{previews.length}
             件のサーバー上の観察本文{withAttachments ? "・添付と専有派生画像" : ""}
-            と、その本人による修正履歴を削除します。元に戻せません。端末の原本・写真・書き出しは残ります。
+            と本人の修正履歴を削除します。元に戻せません。
           </p>
           <p>端末Vault、写真アプリ、外部に保管した原本は残ります。</p>
           {withAttachments ? (
@@ -404,7 +424,7 @@ function CleanupBody({
                 checked={confirmed}
                 onChange={(event) => setConfirmed(event.target.checked)}
               />{" "}
-              {previews.some((p) => p.confirmationVersion === 2)
+              {previews.some((p) => (p.confirmationVersion ?? 1) >= 2)
                 ? "選んだ観察の研究・調査・団体・外部利用は私が管理しています。科学・報告採用、共有、外部受領、未解決の団体保管責任はありません。将来の採用・外部提供の前に観察画面で削除を停止し、処理中は採用・外部提供を始めません。"
                 : "選んだ観察は科学的に採用されておらず、共有や報告などの外部利用もありません。"}
             </label>
@@ -428,57 +448,54 @@ function CleanupBody({
         </div>
       ) : (
         <>
-          <button
-            type="button"
-            className={secondaryButtonClass}
-            disabled={busy || !selectable.length}
-            onClick={() => setSelected(selectable.map((i) => i.observationId))}
-          >
-            表示中の削除候補をすべて選択
-          </button>
-          <ul className="space-y-3">
-            {items.map((item) => {
-              const job = primaryJob.get(item.observationId);
-              return (
-                <li key={item.observationId} className="rounded border p-3">
-                  <label>
-                    <input
-                      type="checkbox"
-                      disabled={busy || !item.eligible || !!job}
-                      checked={selected.includes(item.observationId)}
-                      onChange={(event) =>
-                        setSelected((previous) =>
-                          event.target.checked
-                            ? [...previous, item.observationId]
-                            : previous.filter((id) => id !== item.observationId),
-                        )
-                      }
-                    />
-                    {item.name} ／ {observedAt(item.observedAt)}
-                  </label>
-                  {job ? (
-                    <CleanupJobStatus job={job} />
-                  ) : (
-                    <p>
-                      {item.eligible
-                        ? item.marked
-                          ? "整理候補"
-                          : "削除候補"
-                        : holdReasons[item.holdReason ?? "eligibility_unconfirmed"]}
-                    </p>
-                  )}
-                  {!job ? (
-                    <Link
-                      href={`/observations/${item.observationId}/edit`}
-                      className="text-accent underline"
-                    >
-                      {item.name}の観察詳細
-                    </Link>
-                  ) : null}
-                </li>
-              );
-            })}
-          </ul>
+          <h2 className="font-semibold">削除候補</h2>
+          {selectable.length ? (
+            <>
+              <button
+                type="button"
+                className={secondaryButtonClass}
+                disabled={busy}
+                onClick={() => setSelected(selectable.map((item) => item.observationId))}
+              >
+                表示中の削除候補をすべて選択
+              </button>
+              <ul className="space-y-3">
+                {selectable.map((item) => (
+                  <li key={item.observationId} className="space-y-1 rounded border p-3">
+                    <label className="flex min-h-11 items-start gap-2 py-2">
+                      <input
+                        type="checkbox"
+                        className="mt-1"
+                        disabled={busy}
+                        checked={selected.includes(item.observationId)}
+                        onChange={(event) =>
+                          setSelected((previous) =>
+                            event.target.checked
+                              ? [...previous, item.observationId]
+                              : previous.filter((id) => id !== item.observationId),
+                          )
+                        }
+                      />
+                      <span>
+                        <ObservationSummary item={item} />
+                      </span>
+                    </label>
+                    <ObservationDetailLink item={item} />
+                  </li>
+                ))}
+              </ul>
+              <button
+                type="button"
+                className={buttonClass}
+                disabled={busy || !selectedCandidates.length}
+                onClick={() => void work(preview)}
+              >
+                選択した{selectedCandidates.length}件の削除内容を確認
+              </button>
+            </>
+          ) : (
+            <p>表示中の記録には削除候補がありません。</p>
+          )}
           {nextCursor ? (
             <button
               type="button"
@@ -489,37 +506,60 @@ function CleanupBody({
               さらに読み込む
             </button>
           ) : null}
-          <button
-            type="button"
-            className={buttonClass}
-            disabled={busy || !selectedCandidates.length}
-            onClick={() => void work(preview)}
-          >
-            選択した{selectedCandidates.length}件の削除内容を確認
-          </button>
+          {held.length ? (
+            <details className="space-y-2 rounded border p-3">
+              <summary className="cursor-pointer font-semibold">保留中の観察</summary>
+              <ul className="space-y-3">
+                {held.map((item) => (
+                  <li key={item.observationId} className="space-y-1">
+                    <p>
+                      <ObservationSummary item={item} />
+                    </p>
+                    <p>{holdReasons[item.holdReason ?? "eligibility_unconfirmed"]}</p>
+                    <ObservationDetailLink item={item} />
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
+          {pendingJobs.length ? (
+            <section aria-label="処理中・確認が必要な削除" className="space-y-2 rounded border p-3">
+              <h2 className="font-semibold">処理中・確認が必要な削除</h2>
+              <ul className="space-y-3">
+                {pendingJobs.map((job) => (
+                  <li key={job.requestId}>
+                    <CleanupJobStatus job={job} history />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+          {history.length || nextJobsCursor ? (
+            <details className="space-y-2 rounded border p-3">
+              <summary className="cursor-pointer font-semibold">削除履歴</summary>
+              {history.length ? (
+                <ul aria-label="削除依頼の履歴" className="space-y-3">
+                  {history.map((job) => (
+                    <li key={job.requestId}>
+                      <CleanupJobStatus job={job} history />
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {nextJobsCursor ? (
+                <button
+                  type="button"
+                  className={secondaryButtonClass}
+                  disabled={busy}
+                  onClick={() => void work((signal) => loadMore("jobs", signal))}
+                >
+                  以前の削除依頼をさらに読み込む
+                </button>
+              ) : null}
+            </details>
+          ) : null}
         </>
       )}
-      {jobs.some((job) => !visibleRequests.has(job.requestId)) ? (
-        <ul aria-label="削除依頼の履歴" className="space-y-3">
-          {jobs
-            .filter((job) => !visibleRequests.has(job.requestId))
-            .map((job) => (
-              <li key={job.requestId}>
-                <CleanupJobStatus job={job} history />
-              </li>
-            ))}
-        </ul>
-      ) : null}
-      {nextJobsCursor ? (
-        <button
-          type="button"
-          className={secondaryButtonClass}
-          disabled={busy || !!previews.length}
-          onClick={() => void work((signal) => loadMore("jobs", signal))}
-        >
-          以前の削除依頼をさらに読み込む
-        </button>
-      ) : null}
       <button
         type="button"
         className={secondaryButtonClass}
@@ -528,12 +568,6 @@ function CleanupBody({
       >
         一覧・依頼済みの状態を照合する
       </button>
-      <p className="text-sm">
-        {withAttachments
-          ? "完了は今回照合した管理対象DBとStorageの不在を示します。履歴を開くと同じ処理で再確認します。"
-          : ""}
-        処理中・確認が必要な依頼は自動再送しません。旧Queueの再同期が拒否されても、端末の原本を消さずに保全してください。
-      </p>
     </section>
   );
 }

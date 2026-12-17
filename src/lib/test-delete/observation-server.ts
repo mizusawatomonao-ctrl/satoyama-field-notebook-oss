@@ -11,6 +11,7 @@ import { createPhotoStorage } from "./photo-storage";
 import { reconcilePhoto } from "./photo-server";
 import { observationDeleteEnabled } from "./features";
 import { readDisposalAuthority } from "./disposal-authority";
+import { createMediaDisposalServer } from "./media-disposal-server";
 import {
   cleanupStatusVersionHeader,
   deleteOutput,
@@ -79,6 +80,7 @@ export function createOwnerObservationDeleteServer(
   const seal = createPreviewSeal(env.TEST_DELETE_DATABASE_URL ?? "");
   const ownerSeal = createPreviewSeal(env.TEST_DELETE_DATABASE_URL ?? "", true);
   const migratedSeal = createPreviewSeal(env.TEST_DELETE_DATABASE_URL ?? "", false, true);
+  const disposeMedia = createMediaDisposalServer(env, db);
   const allowOwner = env.TEST_DELETE_OWNER_OBSERVATION_ADMISSION_ENABLED === "true";
   const allowExtended = env.TEST_DELETE_EXTENDED_ENABLED === "true";
   const protocol = { protocolVersion: 2, migratedProtocol: 1 };
@@ -103,6 +105,7 @@ export function createOwnerObservationDeleteServer(
       const value = await db.bundleUi(identity, "list", null, null, {
         stream: input.stream ?? "both",
         cursor: input.cursor ?? null,
+        displayVersion: 1,
         ...admission,
         showHistory,
       });
@@ -115,9 +118,16 @@ export function createOwnerObservationDeleteServer(
     if (input.action === "candidate")
       return deleteOutput.parse(await db.candidate(identity, input.observationId, input.marked));
     if (input.action === "stop") {
-      const result = await db.bundleUi(identity, "stop", input.observationId, null, protocol);
+      const result = await db.stopDisposal(identity, input.observationId);
       return { status: result.state === "stopped" ? "stopped" : "unavailable" };
     }
+    const newDisposal = await disposeMedia(
+      input,
+      identity,
+      AbortSignal.any([request.signal, AbortSignal.timeout(40_000)]),
+      () => verify(request, AbortSignal.timeout(5000)),
+    );
+    if (newDisposal) return newDisposal;
     const finish = async (
       job: Record<string, unknown>,
       observationId: string,

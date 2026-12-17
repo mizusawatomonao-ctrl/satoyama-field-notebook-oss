@@ -13,10 +13,12 @@ export async function m6ApprovalFixture(
   options: {
     accounts?: { owner: string; grantor: string };
     originals?: Buffer[];
-    storageKey?: (owner: string, media: string) => string;
+    storageKey?: (owner: string, media: string, index: number) => string;
+    video?: { index: number; bytes: Buffer };
     upload?: (key: string, bytes: Buffer, mimeType: string) => Promise<void>;
     derivative?: { bytes: Buffer; width: number; height: number };
     textOnlyArchive?: boolean;
+    omitCrossSurveyCorrection?: boolean;
     emptyDisposalObservations?: number;
   } = {},
 ) {
@@ -91,15 +93,15 @@ export async function m6ApprovalFixture(
     for (const id of surveys)
       await db.query(
         `insert into public.surveys
-      (id,owner_id,site_id,creator_participant_id,started_at,ended_at,updated_at)
-      values($1,$2,$3,$4,'2026-10-01T00:00:00Z','2026-10-01T01:00:00Z','2026-10-01T01:00:00.123456Z')`,
+      (id,owner_id,observer_id,site_id,creator_participant_id,started_at,ended_at,updated_at)
+      values($1,$2,$2,$3,$4,'2026-10-01T00:00:00Z','2026-10-01T01:00:00Z','2026-10-01T01:00:00.123456Z')`,
         [id, owner, site, ownerParticipant],
       );
     for (const [i, id] of observations.entries())
       await db.query(
         `insert into public.observations
-      (id,owner_id,survey_id,creator_participant_id,observed_at,notes,archived_at)
-      values($1,$2,$3,$4,'2026-10-01T00:10:00Z','synthetic retained science',$5)`,
+      (id,owner_id,observer_id,survey_id,creator_participant_id,observed_at,notes,archived_at)
+      values($1,$2,$2,$3,$4,'2026-10-01T00:10:00Z','synthetic retained science',$5)`,
         [id, owner, survey, ownerParticipant, i === 2 ? "2026-10-01T01:00:00Z" : null],
       );
     const emptyDisposalObservations = Array.from(
@@ -121,12 +123,15 @@ export async function m6ApprovalFixture(
         [owner, emptyDisposalObservations[0].id],
       );
     for (const [i, id] of media.entries()) {
-      const bytes = options.originals?.[i] ?? Buffer.from(`synthetic-original-${i}`);
-      const key = options.storageKey?.(owner, id) ?? `${owner}/合成 原本 e\u0301 %2F/${id}.jpg`;
+      const video = options.video?.index === i ? options.video : undefined;
+      const bytes =
+        video?.bytes ?? options.originals?.[i] ?? Buffer.from(`synthetic-original-${i}`);
+      const mime = video ? "video/mp4" : options.originals ? "image/png" : "image/jpeg";
+      const key = options.storageKey?.(owner, id, i) ?? `${owner}/合成 原本 e\u0301 %2F/${id}.jpg`;
       await db.query(
         `insert into public.media_assets(id,owner_id,observation_id,client_sync_id,media_type,
         storage_bucket,storage_path,mime_type,file_size_bytes,checksum_sha256,upload_status,uploaded_at)
-        values($1,$2,$3,$4,'image','media',$5,$8,$6,$7,'uploaded','2026-10-01T00:30:00Z')`,
+        values($1,$2,$3,$4,$9,'media',$5,$8,$6,$7,'uploaded','2026-10-01T00:30:00Z')`,
         [
           id,
           owner,
@@ -135,11 +140,11 @@ export async function m6ApprovalFixture(
           key,
           bytes.length,
           createHash("sha256").update(bytes).digest("hex"),
-          options.originals ? "image/png" : "image/jpeg",
+          mime,
+          video ? "video" : "image",
         ],
       );
-      if (options.upload)
-        uploads.push({ key, bytes, mimeType: options.originals ? "image/png" : "image/jpeg" });
+      if (options.upload) uploads.push({ key, bytes, mimeType: mime });
       else
         await db.query(
           "insert into storage.objects(bucket_id,name,metadata) values('media',$1,$2::jsonb)",
@@ -172,12 +177,13 @@ export async function m6ApprovalFixture(
           [derivativeExpectation.key, JSON.stringify({ size: bytes.length })],
         );
     }
-    await db.query(
-      `insert into public.observation_survey_change_events
+    if (!options.omitCrossSurveyCorrection)
+      await db.query(
+        `insert into public.observation_survey_change_events
       (observation_id,owner_id,old_survey_id,new_survey_id,changed_by,changed_at,reason,request_id)
       values($1,$2,$3,$4,$2,'2026-10-01T00:20:00Z','synthetic cross-Survey correction',$5)`,
-      [observations[0], owner, surveys[1], survey, randomUUID()],
-    );
+        [observations[0], owner, surveys[1], survey, randomUUID()],
+      );
     await db.query(
       `insert into public.v1_archive_state_events
       (entity_kind,survey_id,observation_id,old_archived_at,new_archived_at,changed_by,changed_at,reason,request_id)

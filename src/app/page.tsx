@@ -79,11 +79,9 @@ export default async function HomePage() {
         </Link>
       ) : null}
       {testDeleteUiEnabled() && user.is_anonymous === false ? (
-        <Card title="試験記録の整理">
-          <Link href="/my/test-records" prefetch={false} className={secondaryButtonClass}>
-            自分のテスト記録を整理
-          </Link>
-        </Card>
+        <Link href="/my/test-records" prefetch={false} className={secondaryButtonClass}>
+          観察記録の整理
+        </Link>
       ) : null}
 
       {photoCustodyTrial ? (

@@ -16,16 +16,19 @@ import type { ObservationMediaCheck } from "@/lib/media/observation-list-contrac
 import { readConfirmedDerivative } from "./native-media-summary";
 import { OwnerOriginalView } from "./owner-original-view";
 import { PhotoDeletePanel } from "./photo-delete-panel";
+import { ObservationDeletePanel } from "./observation-delete-panel";
 
 const galleryButton = "min-h-11 rounded-md border border-current/30 px-4 py-2";
 type Props = {
   account: string;
   survey: string;
   observationId: string;
+  timeZone: string;
   namespace: ActiveNamespace;
   showThumbnails: boolean;
   generateThumbnail: boolean;
   photoDeleteEnabled: boolean;
+  retiredAttachmentDeleteEnabled: boolean;
 };
 
 function pageAvailable() {
@@ -140,6 +143,7 @@ function ConfirmedGallery(props: Props & { available: boolean }) {
                   match={result?.candidates?.get(id)}
                   selected={selected?.id === id ? selected.mode : undefined}
                   select={(mode) => setSelected(mode ? { id, mode } : undefined)}
+                  onDisposed={() => setRemoved((ids) => [...ids, id])}
                 />
               )
             );
@@ -173,6 +177,7 @@ type MediumProps = Props & {
   match?: ListCacheCandidate;
   selected?: "preview" | "original";
   select(mode?: "preview" | "original"): void;
+  onDisposed(): void;
 };
 
 function OwnerMedium({
@@ -188,6 +193,9 @@ function OwnerMedium({
   match,
   selected,
   select,
+  timeZone,
+  retiredAttachmentDeleteEnabled,
+  onDisposed,
 }: MediumProps) {
   const id = entry.media_asset_id;
   const video = entry.media_type === "video";
@@ -355,6 +363,18 @@ function OwnerMedium({
               : "サーバー原本の退役処理・確認中です。"}
           </p>
           {entry.original_provenance && <SavedOriginalFacts facts={entry.original_provenance} />}
+          {retiredAttachmentDeleteEnabled && retirement === "server_original_retired" ? (
+            <details>
+              <summary className="min-h-11 cursor-pointer py-2">添付の整理</summary>
+              <ObservationDeletePanel
+                observationId={observationId}
+                surveyId={survey}
+                timeZone={timeZone}
+                mediaId={id}
+                onDisposed={onDisposed}
+              />
+            </details>
+          ) : null}
         </>
       ) : (
         <button type="button" className={galleryButton} onClick={() => open("original")}>

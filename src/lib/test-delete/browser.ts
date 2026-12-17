@@ -10,10 +10,15 @@ import {
   type ObservationDeleteInput,
   type DeleteOutput,
   type DeleteJob,
+  type ConfirmationVersion,
 } from "./contract";
 
-const receipt = z.object({ observationId: z.uuid(), requestId: z.uuid() }).strict();
+const receipt = z
+  .object({ observationId: z.uuid(), requestId: z.uuid(), mediaId: z.uuid().optional() })
+  .strict();
 export type DeleteReceipt = z.infer<typeof receipt>;
+const sameTarget = (left: DeleteReceipt, right: DeleteReceipt) =>
+  left.observationId === right.observationId && left.mediaId === right.mediaId;
 export function receiptKey(namespace: ActiveNamespace, bundle = false) {
   return `satoyama.test-delete.${bundle ? "observations" : "requests"}.v1:${bindingKey(namespace)}`;
 }
@@ -23,11 +28,9 @@ export function readReceipts(namespace: ActiveNamespace, bundle = false): Delete
 }
 function remember(namespace: ActiveNamespace, value: DeleteReceipt, bundle = false) {
   const previous = readReceipts(namespace, bundle);
-  if (
-    previous.some((r) => r.requestId === value.requestId && r.observationId !== value.observationId)
-  )
+  if (previous.some((r) => r.requestId === value.requestId && !sameTarget(r, value)))
     throw new Error("request_target_mismatch");
-  const existing = previous.find((r) => r.observationId === value.observationId);
+  const existing = previous.find((r) => sameTarget(r, value));
   if (existing && existing.requestId !== value.requestId) throw new Error("existing_request");
   if (!existing) {
     if (previous.length >= 500) throw new Error("request_storage_full");
@@ -68,8 +71,11 @@ export function ownerDeleteCall(
 ) {
   return withNativeMediaContext(namespace, signal, async (context) => {
     const result = await call(context, input, bundle);
-    if (bundle && input.action === "inspect" && result.status === "not_registered")
-      await syncedDerivativeCache.fenceObservation(namespace, input.observationId, false);
+    if (bundle && input.action === "inspect" && result.status === "not_registered") {
+      if ("mediaId" in input && input.mediaId)
+        await syncedDerivativeCache.allow(namespace, input.mediaId);
+      else await syncedDerivativeCache.fenceObservation(namespace, input.observationId, false);
+    }
     return result;
   });
 }
@@ -79,7 +85,7 @@ export function ownerDeleteCall(
 export async function confirmOwnerDelete(
   namespace: ActiveNamespace,
   signal: AbortSignal,
-  target: DeleteReceipt & { token: string; confirmationVersion?: 1 | 2 },
+  target: DeleteReceipt & { token: string; confirmationVersion?: ConfirmationVersion },
   bundle = false,
 ): Promise<DeleteOutput> {
   return withNativeMediaContext(namespace, signal, (context) =>
@@ -87,9 +93,7 @@ export async function confirmOwnerDelete(
       `satoyama-test-delete:${bindingKey(namespace)}:${target.observationId}`,
       async () => {
         context.assertCurrent();
-        const previous = readReceipts(namespace, bundle).find(
-          (r) => r.observationId === target.observationId,
-        );
+        const previous = readReceipts(namespace, bundle).find((r) => sameTarget(r, target));
         if (previous) {
           const known = await call(context, { action: "inspect", ...previous }, bundle);
           if (
@@ -106,14 +110,22 @@ export async function confirmOwnerDelete(
           context.assertCurrent();
           remember(
             namespace,
-            { observationId: target.observationId, requestId: target.requestId },
+            {
+              observationId: target.observationId,
+              requestId: target.requestId,
+              ...(target.mediaId && { mediaId: target.mediaId }),
+            },
             bundle,
           );
         });
         let result: DeleteOutput;
         try {
-          if (bundle)
-            await syncedDerivativeCache.fenceObservation(namespace, target.observationId, true);
+          if (bundle) {
+            if (target.mediaId)
+              await syncedDerivativeCache.invalidate(namespace, target.mediaId, true);
+            else
+              await syncedDerivativeCache.fenceObservation(namespace, target.observationId, true);
+          }
           result = await call(
             context,
             target.confirmationVersion
@@ -122,6 +134,7 @@ export async function confirmOwnerDelete(
                   token: target.token,
                   observationId: target.observationId,
                   requestId: target.requestId,
+                  ...(target.mediaId && { mediaId: target.mediaId }),
                   confirmationVersion: target.confirmationVersion,
                   confirmed: true,
                 }
@@ -131,8 +144,10 @@ export async function confirmOwnerDelete(
         } catch {
           return { status: bundle ? "unavailable" : "needs_check" };
         }
-        if (bundle && (result.status === "review_again" || result.status === "not_registered"))
-          await syncedDerivativeCache.fenceObservation(namespace, target.observationId, false);
+        if (bundle && (result.status === "review_again" || result.status === "not_registered")) {
+          if (target.mediaId) await syncedDerivativeCache.allow(namespace, target.mediaId);
+          else await syncedDerivativeCache.fenceObservation(namespace, target.observationId, false);
+        }
         if (result.status === "review_again" && !bundle) {
           await navigator.locks.request(registryLock, () => {
             context.assertCurrent();
@@ -160,12 +175,16 @@ export async function inspectReceipts(
   const receipts = new Map<string, DeleteReceipt>();
   const listedObservations = new Set<string>();
   for (const job of serverJobs)
-    receipts.set(job.requestId, { observationId: job.observationId, requestId: job.requestId });
-  for (const job of serverJobs) listedObservations.add(job.observationId);
+    receipts.set(job.requestId, {
+      observationId: job.observationId,
+      requestId: job.requestId,
+      ...(job.mediaId && { mediaId: job.mediaId }),
+    });
+  for (const job of serverJobs) listedObservations.add(job.mediaId ?? job.observationId);
   if (includeLocal) {
     try {
       for (const r of readReceipts(namespace, bundle)) {
-        if (!listedObservations.has(r.observationId) && !receipts.has(r.requestId))
+        if (!listedObservations.has(r.mediaId ?? r.observationId) && !receipts.has(r.requestId))
           receipts.set(r.requestId, r);
       }
     } catch {
@@ -246,7 +265,7 @@ export const observationDeleteCall = (
 export const confirmObservationDelete = (
   namespace: ActiveNamespace,
   signal: AbortSignal,
-  target: DeleteReceipt & { token: string; confirmationVersion?: 1 | 2 },
+  target: DeleteReceipt & { token: string; confirmationVersion?: ConfirmationVersion },
 ) => confirmOwnerDelete(namespace, signal, target, true);
 export const readObservationReceipts = (namespace: ActiveNamespace) =>
   readReceipts(namespace, true);

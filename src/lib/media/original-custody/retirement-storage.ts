@@ -13,6 +13,7 @@ const locator = z.object({
     .regex(/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/)
     .refine((path) => !path.split("/").some((part) => part === "." || part === "..")),
 });
+export const disposalStorageLocator = locator;
 const display = locator.extend({
   kind: derivativeKind,
   size: z
@@ -35,6 +36,12 @@ export const retirementManifest = locator.extend({
   displays: z.array(display).min(1).max(3),
 });
 export type RetirementManifest = z.infer<typeof retirementManifest>;
+export const disposalStorageObject = locator.extend({
+  size: z.number().int().positive(),
+  mime: z.string().min(1),
+  sha256,
+});
+type ExactObject = z.infer<typeof disposalStorageObject>;
 
 /** Private PC process only. All locators come from an acknowledged, current
  * DB result. API and manifest outputs never include them. */
@@ -111,12 +118,50 @@ export function createRetirementStorage(url: string, key: string, transport = fe
     }
   }
 
+  async function inspectExact(object: ExactObject, signal: AbortSignal) {
+    const response = await get(object, signal);
+    if (!response) return "absent" as const;
+    const digest = await bytes(response, object.size, object.mime, signal);
+    return digest === object.sha256 ? ("match" as const) : ("different" as const);
+  }
+  async function removeExact(object: z.infer<typeof locator>, claim: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const client = createClient(base.origin, key, {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: {
+        headers: { "x-sfn-retirement-claim": claim },
+        fetch: (input, init) =>
+          transport(input, {
+            ...init,
+            cache: "no-store",
+            redirect: "error",
+            signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+          }),
+      },
+    });
+    const { error } = await client.storage.from(object.bucket).remove([object.path]);
+    if (error) throw new Error("storage_remove_unknown");
+  }
   return {
-    async original(manifest: RetirementManifest, signal: AbortSignal) {
-      const response = await get(manifest, signal);
-      if (!response) return "absent" as const;
-      const digest = await bytes(response, manifest.size, manifest.mime, signal);
-      return digest === manifest.sha256 ? ("match" as const) : ("different" as const);
+    original: inspectExact,
+    inspectExact,
+    async isAbsent(object: z.infer<typeof locator>, signal: AbortSignal) {
+      const response = await get(locator.parse(object), signal);
+      await response?.body?.cancel();
+      return response === null;
+    },
+    async removeDisposal(object: ExactObject, claim: string, signal: AbortSignal) {
+      const exact = disposalStorageObject.parse(object);
+      const path = exact.path.split("/").map(encodeURIComponent).join("/");
+      const response = await transport(`${base.origin}/storage/v1/object/${exact.bucket}/${path}`, {
+        method: "DELETE",
+        headers: { apikey: key, Authorization: `Bearer ${key}`, "x-sfn-disposal-claim": claim },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+        cache: "no-store",
+        redirect: "error",
+      });
+      await response.body?.cancel().catch(() => {});
+      if (!response.ok) throw new Error("storage_remove_unknown");
     },
     async displays(manifest: RetirementManifest, signal: AbortSignal) {
       const hashes: Record<string, string> = {};
@@ -145,22 +190,7 @@ export function createRetirementStorage(url: string, key: string, transport = fe
       return hashes;
     },
     async removeOriginal(manifest: RetirementManifest, claim: string, signal: AbortSignal) {
-      signal.throwIfAborted();
-      const client = createClient(base.origin, key, {
-        auth: { persistSession: false, autoRefreshToken: false },
-        global: {
-          headers: { "x-sfn-retirement-claim": claim },
-          fetch: (input, init) =>
-            transport(input, {
-              ...init,
-              cache: "no-store",
-              redirect: "error",
-              signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
-            }),
-        },
-      });
-      const { error } = await client.storage.from(manifest.bucket).remove([manifest.path]);
-      if (error) throw new Error("storage_remove_unknown");
+      await removeExact(manifest, claim, signal);
     },
   };
 }

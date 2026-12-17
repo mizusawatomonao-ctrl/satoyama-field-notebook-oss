@@ -41,6 +41,7 @@ import { nativeMediaFeatures, nativeThumbnailAllowed } from "@/lib/media/native-
 import { PhotoDisplayToggle } from "@/components/media/photo-display-toggle";
 import { photoDeleteEnabled } from "@/lib/test-delete/photo-server";
 import { observationDeleteEnabled } from "@/lib/test-delete/features";
+import { readDisposalAuthority } from "@/lib/test-delete/disposal-authority";
 
 export default async function EditObservationPage({
   params,
@@ -249,6 +250,12 @@ export default async function EditObservationPage({
               generateThumbnail={user.is_anonymous === false && nativeThumbnailAllowed(user.id)}
               showThumbnails={displayMode !== "off"}
               photoDeleteEnabled={photoDeleteEnabled()}
+              retiredAttachmentDeleteEnabled={
+                observationDeleteEnabled() &&
+                readDisposalAuthority(process.env.TEST_DELETE_DISPOSAL_AUTHORITY)?.types.includes(
+                  "retired_preview",
+                )
+              }
               ownerMedia={isOwner ? { account: user.id, survey: survey.id } : undefined}
             />
           ) : (
