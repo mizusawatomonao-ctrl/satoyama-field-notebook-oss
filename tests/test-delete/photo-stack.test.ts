@@ -256,7 +256,9 @@ describe.skipIf(!STACK_AVAILABLE)("C uses the official Storage API on the exact 
           metadata: read.metadata ?? undefined,
           metadataState: read.metadataState,
         }
-      : null;
+      : read.state === "mismatch"
+        ? { state: "mismatch" as const }
+        : null;
   }
 
   async function removeRetirementFixture(subject: string, operation: string) {
@@ -375,10 +377,6 @@ describe.skipIf(!STACK_AVAILABLE)("C uses the official Storage API on the exact 
         state: "retirement_pending",
         hold: null,
       });
-      await admin.query(
-        "update private.original_retirements set started_at=now()-interval '6 minutes' where id=$1",
-        [operation],
-      );
       expect(await recordDrainBatch([operation], approval, "fixture original only")).toHaveLength(
         1,
       );
@@ -720,10 +718,6 @@ describe.skipIf(!STACK_AVAILABLE)("C uses the official Storage API on the exact 
         hold: null,
       });
       await admin.query(
-        "update private.original_retirements set started_at=now()-interval '6 minutes' where id=$1",
-        [operation],
-      );
-      await admin.query(
         `insert into private.original_retirement_drain_receipts(operation_id,storage_identity,valid_until,evidence_reference)
         select id,storage_identity,now()+interval '5 minutes','isolated synthetic legacy Storage'
         from private.original_retirements where id=$1`,
@@ -907,11 +901,16 @@ describe.skipIf(!STACK_AVAILABLE)("C uses the official Storage API on the exact 
       }
       await expect(workflow.plan(target, signal())).resolves.toMatchObject({
         hold: "display_missing",
+        checkStatus: { external: "not_checked", display: "failed", metadata: "not_checked" },
       });
       expect((await x.generate(target.id)).status).toBe(204);
       expect((await x.generate(second.mediaId)).status).toBe(204);
       wrongFile = true;
-      expect(await workflow.plan(target, signal())).toMatchObject({ hold: "external_readback" });
+      expect(await workflow.plan(target, signal())).toMatchObject({
+        hold: "external_readback",
+        holdDetail: "external_mismatch",
+        checkStatus: { external: "failed", display: "not_checked", metadata: "not_checked" },
+      });
       wrongFile = false;
       const planned = await workflow.plan(target, signal());
       expect(planned).toMatchObject({
@@ -929,13 +928,48 @@ describe.skipIf(!STACK_AVAILABLE)("C uses the official Storage API on the exact 
       await admin.query(
         "update private.original_retirement_control set admit_until=now()+interval '1 hour',delete_until=now()+interval '1 hour'",
       );
-      expect(await workflow.process("stage", planned, approval, signal())).toMatchObject({
-        state: "retirement_pending",
-        hold: null,
+      const deliveryBeforeStage = await dedicatedDeliveryCaller();
+      const originalSelection = (media: string) =>
+        ({ media, objectClass: "original", version: null, range: null }) as const;
+      try {
+        const pending = await deliveryBeforeStage.db.resolve(
+          x.identity,
+          originalSelection(planned.id),
+          signal(),
+        );
+        const releasing = await deliveryBeforeStage.db.resolve(
+          x.identity,
+          originalSelection(secondPlan.id),
+          signal(),
+        );
+        await deliveryBeforeStage.db.finalize(
+          releasing,
+          x.identity,
+          originalSelection(secondPlan.id),
+          signal(),
+        );
+        expect(await workflow.process("stage", planned, approval, signal())).toMatchObject({
+          state: "retirement_pending",
+          hold: null,
+        });
+        expect(await workflow.process("stage", secondPlan, approval, signal())).toMatchObject({
+          state: "retirement_pending",
+          hold: null,
+        });
+        expect(await workflow.process("execute", planned, approval, signal())).toMatchObject({
+          hold: "drain_unverified",
+          holdDetail: "original_delivery_active",
+        });
+        await deliveryBeforeStage.db.discard(pending);
+      } finally {
+        await deliveryBeforeStage.close();
+      }
+      await expect(workflow.plan(planned, signal())).resolves.toMatchObject({
+        holdDetail: "existing_retirement_operation",
       });
-      expect(await workflow.process("stage", secondPlan, approval, signal())).toMatchObject({
-        state: "retirement_pending",
-        hold: null,
+      expect(await workflow.process("execute", secondPlan, approval, signal())).toMatchObject({
+        hold: "drain_unverified",
+        holdDetail: "original_delivery_active",
       });
       await expect(x.admit(target.id)).rejects.toThrow();
       await expect(x.admit(other.mediaId)).rejects.toThrow();
@@ -957,10 +991,6 @@ describe.skipIf(!STACK_AVAILABLE)("C uses the official Storage API on the exact 
         },
       );
       expect(deletes).toBe(0);
-      await admin.query(
-        "update private.original_retirements set started_at=now()-interval '6 minutes' where id=any($1::uuid[])",
-        [[operation, secondOperation]],
-      );
       expect(
         await recordDrainBatch([operation, secondOperation], approval, "isolated shared drain"),
       ).toEqual(
@@ -972,6 +1002,28 @@ describe.skipIf(!STACK_AVAILABLE)("C uses the official Storage API on the exact 
           })),
         ),
       );
+      await admin.query(
+        `update private.original_retirement_drain_receipts set
+          storage_identity=jsonb_set(storage_identity,'{version}','"fixture-wrong-version"')
+          where operation_id=$1`,
+        [operation],
+      );
+      expect(await workflow.process("execute", planned, approval, signal())).toMatchObject({
+        holdDetail: "drain_identity_mismatch",
+      });
+      await recordDrainBatch([operation], approval, "isolated restored identity");
+      await admin.query(
+        `update private.original_retirement_drain_receipts set
+          verified_at=now()-interval '2 seconds',valid_until=now()-interval '1 second'
+          where operation_id=$1`,
+        [operation],
+      );
+      expect(await workflow.process("execute", planned, approval, signal())).toMatchObject({
+        holdDetail: "drain_expired",
+        outcome: "expired",
+      });
+      expect(deletes).toBe(0);
+      await recordDrainBatch([operation], approval, "isolated current readback");
       // The database commits attempt 1, but the caller loses the acknowledgement.
       loseClaim = true;
       expect(await workflow.process("execute", planned, approval, signal())).toMatchObject({
@@ -1083,6 +1135,10 @@ describe.skipIf(!STACK_AVAILABLE)("C uses the official Storage API on the exact 
       expect(history.rows.slice(1, 3)).toEqual(firstAudit.rows);
       expect(await workflow.process("reconcile", planned, approval, signal())).toMatchObject({
         state: "server_original_retired",
+      });
+      expect(await workflow.process("execute", planned, approval, signal())).toMatchObject({
+        state: "server_original_retired",
+        outcome: "succeeded",
       });
       expect(deletes).toBe(1);
       expect(

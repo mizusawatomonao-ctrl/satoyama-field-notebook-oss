@@ -170,7 +170,7 @@ export default defineConfig({
       {
         test: {
           name: "unit",
-          include: ["src/**/*.test.ts"],
+          include: ["src/**/*.test.ts", "tools/original-retirement/*.test.ts"],
           environment: "node",
         },
       },
