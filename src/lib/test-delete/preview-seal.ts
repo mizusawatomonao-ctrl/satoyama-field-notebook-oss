@@ -2,6 +2,72 @@ import "server-only";
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { UploadIdentity } from "../media/native-v2/protocol";
+import { upperKinds } from "./upper-contract";
+
+function sealKey(databaseUrl: string, domain: string) {
+  const password = decodeURIComponent(new URL(databaseUrl).password);
+  if (password.length < 32) throw new Error("test_delete_unavailable");
+  return Buffer.from(hkdfSync("sha256", password, domain, "aes-256-gcm", 32));
+}
+
+const upperProof = z.strictObject({
+  kind: z.enum(upperKinds),
+  targetId: z.uuid(),
+  requestId: z.uuid(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  expires: z.number().int(),
+});
+
+export function createUpperPreviewSeal(databaseUrl: string, identity: UploadIdentity) {
+  const domain = "satoyama/test-delete/upper-preview/v1";
+  const key = sealKey(databaseUrl, domain);
+  const aad = Buffer.from(
+    JSON.stringify([domain, identity.subject, identity.binding, identity.authSessionId]),
+  );
+  return {
+    seal(
+      target: Pick<z.infer<typeof upperProof>, "kind" | "targetId" | "requestId">,
+      digest: unknown,
+    ) {
+      const value = upperProof.parse({
+        kind: target.kind,
+        targetId: target.targetId,
+        requestId: target.requestId,
+        digest,
+        expires: Date.now() + 10 * 60_000,
+      });
+      const iv = randomBytes(12);
+      const cipher = createCipheriv("aes-256-gcm", key, iv);
+      cipher.setAAD(aad);
+      const encrypted = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
+      return Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString("base64url");
+    },
+    open(
+      input: Pick<z.infer<typeof upperProof>, "kind" | "targetId" | "requestId"> & {
+        proof: string;
+      },
+    ) {
+      const bytes = Buffer.from(input.proof, "base64url");
+      const decipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(0, 12));
+      decipher.setAAD(aad);
+      decipher.setAuthTag(bytes.subarray(12, 28));
+      const value = upperProof.parse(
+        JSON.parse(
+          Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString("utf8"),
+        ),
+      );
+      if (
+        value.expires <= Date.now() ||
+        value.kind !== input.kind ||
+        value.targetId !== input.targetId ||
+        value.requestId !== input.requestId
+      ) {
+        throw new Error("test_delete_unavailable");
+      }
+      return value.digest;
+    },
+  };
+}
 
 const proof = z
   .object({
@@ -46,9 +112,7 @@ export function createPreviewSeal(
       : ownerObservation
         ? "v2."
         : "";
-  const password = decodeURIComponent(new URL(databaseUrl).password);
-  if (password.length < 32) throw new Error("test_delete_unavailable");
-  const key = Buffer.from(hkdfSync("sha256", password, domain, "aes-256-gcm", 32));
+  const key = sealKey(databaseUrl, domain);
   return {
     seal(
       identity: UploadIdentity,

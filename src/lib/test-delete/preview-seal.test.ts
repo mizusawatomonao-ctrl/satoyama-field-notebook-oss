@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, test, vi } from "vitest";
 vi.mock("server-only", () => ({}));
-import { createPreviewSeal, manifestDigest } from "./preview-seal";
-import { testDeleteUiEnabled } from "./features";
+import { createPreviewSeal, createUpperPreviewSeal, manifestDigest } from "./preview-seal";
+import { testDeleteUiEnabled, upperCleanupEnabled } from "./features";
 const identity = {
   subject: randomUUID(),
   anonymous: false,
@@ -65,5 +65,26 @@ describe("server-owned destructive preview seal", () => {
     expect(
       testDeleteUiEnabled({ TEST_DELETE_UI_ENABLED: "true", TEST_DELETE_NO_MEDIA_ENABLED: "true" }),
     ).toBe(true);
+  });
+  test("upper confirmation requires its own flag and an unexpired exact-target proof", () => {
+    const base = { TEST_DELETE_UI_ENABLED: "true", TEST_DELETE_NO_MEDIA_ENABLED: "true" };
+    expect(upperCleanupEnabled(base)).toBe(false);
+    expect(upperCleanupEnabled({ ...base, TEST_DELETE_UPPER_ENABLED: "true" })).toBe(true);
+    const seal = createUpperPreviewSeal(url, identity);
+    const target = { kind: "site" as const, targetId: randomUUID(), requestId: randomUUID() };
+    const digest = "a".repeat(64);
+    const proof = seal.seal(target, digest);
+    expect(seal.open({ ...target, proof })).toBe(digest);
+    expect(() => seal.open({ ...target, kind: "location", proof })).toThrow();
+    expect(() => seal.open({ ...target, targetId: randomUUID(), proof })).toThrow();
+    expect(() => seal.open({ ...target, requestId: randomUUID(), proof })).toThrow();
+    const newSession = createUpperPreviewSeal(url, { ...identity, authSessionId: randomUUID() });
+    expect(() => newSession.open({ ...target, proof })).toThrow();
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11 * 60_000);
+    try {
+      expect(() => seal.open({ ...target, proof })).toThrow();
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

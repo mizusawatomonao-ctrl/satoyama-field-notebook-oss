@@ -18,7 +18,8 @@ export type ParticipantStatus = "active" | "claimed" | "disabled" | "retained";
 export type ParticipantAuthKind = "anonymous" | "permanent";
 export type DeviceInstallationState = "active" | "retired" | "revoked" | "anonymized";
 export type SecurityAuditActorKind = "system" | "participant";
-export type SecurityAuditAction = GeneratedDatabase["public"]["Enums"]["security_audit_action"];
+export type SecurityAuditAction =
+  GeneratedDatabase["public"]["Enums"]["security_audit_action"] | "program_name_corrected";
 export type SecurityAuditTargetType =
   GeneratedDatabase["public"]["Enums"]["security_audit_target_type"];
 
@@ -555,6 +556,39 @@ export type Database = {
     };
     Views: Record<string, never>;
     Functions: SiteFunctions & {
+      correct_unused_location: {
+        Args: {
+          p_site_id: string;
+          p_location_id: string;
+          p_parent_location_id: string | null;
+          p_location_type: LocationType;
+          p_code: string | null;
+          p_name: string;
+        };
+        Returns: Json;
+      };
+      list_program_names_for_administration: {
+        Args: Record<string, never>;
+        Returns: Json;
+      };
+      correct_program_name: {
+        Args: { p_program_id: string; p_expected_name: string; p_name: string; p_reason: string };
+        Returns: undefined;
+      };
+      get_official_survey_edit_fields: {
+        Args: { p_survey_id: string };
+        Returns: Json;
+      };
+      update_official_survey_metadata: {
+        Args: {
+          p_survey_id: string;
+          p_expected_updated_at: string;
+          p_weather: string | null;
+          p_air_temperature_c: number | null;
+          p_notes: string | null;
+        };
+        Returns: undefined;
+      };
       list_active_leader_programs_safe: {
         Args: Record<string, never>;
         Returns: Json;

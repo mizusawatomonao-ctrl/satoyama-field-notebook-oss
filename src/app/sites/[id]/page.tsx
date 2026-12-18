@@ -1,4 +1,6 @@
 import Link from "next/link";
+import { upperCleanupEnabled } from "@/lib/test-delete/features";
+import { UpperCleanupControl } from "@/components/field/upper-cleanup";
 import { getSiteCatalog } from "@/lib/field/site-access";
 import {
   hasVisibleV1SiteReference,
@@ -40,6 +42,7 @@ export default async function SitePage({ params }: { params: Promise<{ id: strin
   if (!catalog) notFound();
   const { site, locations } = catalog;
   const protectedReference = await hasVisibleV1SiteReference(supabase, site.id);
+  const showCleanup = upperCleanupEnabled() && site.authz_version === 2 && !protectedReference;
 
   const tree = flattenLocationTree(buildLocationTree(locations ?? []));
   const options = tree.map((l) => ({ id: l.id, label: locationLabel(l), depth: l.depth }));
@@ -71,6 +74,9 @@ export default async function SitePage({ params }: { params: Promise<{ id: strin
         </div>
       )}
 
+      {showCleanup ? (
+        <UpperCleanupControl key={site.id} kind="site" targetId={site.id} targetLabel={site.name} />
+      ) : null}
       <Card title="調査を開始">
         <p>{V1_READ_ONLY_MESSAGE} 新しい記録には公式Sessionを使用してください。</p>
       </Card>
@@ -86,6 +92,13 @@ export default async function SitePage({ params }: { params: Promise<{ id: strin
               >
                 <span className="text-base">{locationLabel(l)}</span>
                 <span className="text-xs opacity-60">{LOCATION_TYPE_LABELS[l.location_type]}</span>
+                {showCleanup ? (
+                  <UpperCleanupControl
+                    kind="location"
+                    targetId={l.id}
+                    targetLabel={locationLabel(l)}
+                  />
+                ) : null}
               </li>
             ))}
           </ul>

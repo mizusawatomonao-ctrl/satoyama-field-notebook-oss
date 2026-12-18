@@ -1,9 +1,13 @@
 import Link from "next/link";
+import { upperCleanupEnabled } from "@/lib/test-delete/features";
+import { UpperCleanupRecovery, UpperProgramCleanup } from "@/components/field/upper-cleanup";
 import { verifySession } from "@/lib/auth/dal";
+import { ProgramNameForm } from "@/components/field/program-name-form";
 import {
   listActiveLeaderProgramsSafe,
   listLeaderProgramsForSessionManagementSafe,
   listOfficialSessionsForManagementSafe,
+  listProgramNamesForAdministration,
 } from "@/lib/field/session-management";
 import { ManagementSessionIdentity } from "@/components/field/management-session-identity";
 import { Card, EmptyState, Page, PageHeader, secondaryButtonClass } from "@/components/ui";
@@ -12,9 +16,10 @@ export const dynamic = "force-dynamic";
 
 export default async function ManagementSessionsPage() {
   const { supabase } = await verifySession();
-  const [programs, creationPrograms] = await Promise.all([
+  const [programs, creationPrograms, administrablePrograms] = await Promise.all([
     listLeaderProgramsForSessionManagementSafe(supabase),
     listActiveLeaderProgramsSafe(supabase),
+    listProgramNamesForAdministration(supabase),
   ]);
   const groups = programs
     ? await Promise.all(
@@ -36,6 +41,18 @@ export default async function ManagementSessionsPage() {
           新しい公式セッションを開始
         </Link>
       ) : null}
+      {upperCleanupEnabled() ? <UpperProgramCleanup /> : null}
+      <UpperCleanupRecovery group="management" />
+      {administrablePrograms && administrablePrograms.length > 0 && (
+        <Card title="Program名を編集">
+          {administrablePrograms.map((program) => (
+            <details key={program.id} className="space-y-2">
+              <summary>{program.name}</summary>
+              <ProgramNameForm key={program.name} program={program} />
+            </details>
+          ))}
+        </Card>
+      )}
       {!available ? (
         <EmptyState>管理情報を利用できません。</EmptyState>
       ) : groups.length === 0 ? (

@@ -5,3 +5,7 @@ export function testDeleteUiEnabled(env: Record<string, string | undefined> = pr
 export function observationDeleteEnabled(env: Record<string, string | undefined> = process.env) {
   return testDeleteUiEnabled(env) && env.TEST_DELETE_OBSERVATION_ENABLED === "true";
 }
+
+export function upperCleanupEnabled(env: Record<string, string | undefined> = process.env) {
+  return testDeleteUiEnabled(env) && env.TEST_DELETE_UPPER_ENABLED === "true";
+}
