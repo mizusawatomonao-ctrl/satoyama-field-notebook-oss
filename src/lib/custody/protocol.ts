@@ -305,7 +305,25 @@ function manifest(
         verification_state: o.verification_state,
         checksum_sha256: o.checksum_sha256,
         retention_only: inventory.retentionOriginalIds.includes(o.id),
+        ...(inventory.originalCleanups.some(
+          (entry) => entry.id === o.id && entry.phase === "purged",
+        )
+          ? { local_binary: "purged_after_external_custody" }
+          : {}),
       })),
+      ...(inventory.originalCleanups.length
+        ? {
+            original_cleanup_evidence: inventory.originalCleanups
+              .filter((entry) => entry.phase === "purged")
+              .map(({ id, operation_id, manifest_sha256, purged_at }) => ({
+                record_id: id,
+                operation_id,
+                manifest_sha256,
+                purged_at,
+                reason: "purged_after_external_custody",
+              })),
+          }
+        : {}),
       ...(inventory.captured.length ? { captured_sync: inventory.captured } : {}),
       drafts: inventory.recovery.drafts.map(({ draft, links, commit }) => ({
         draft_id: draft.draft_id,
@@ -453,7 +471,13 @@ export async function prepareCustodyExport(
       });
     };
     // One persisted original at a time, exact bytes, no decode/re-encode/base64 bundle.
+    const purged = new Set(
+      inventory.originalCleanups
+        .filter((entry) => entry.phase === "purged")
+        .map((entry) => entry.id),
+    );
     for (const original of inventory.originals) {
+      if (purged.has(original.id)) continue;
       const binary = await db.original_blobs.get(original.id);
       integrity(binary);
       await addFile(

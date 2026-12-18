@@ -1,4 +1,8 @@
 import Dexie, { type EntityTable } from "dexie";
+import {
+  installOriginalCleanupFence,
+  type OriginalCleanup,
+} from "@/lib/original-vault/cleanup-terminal";
 import { installDiscardFence, type ObservationDiscard } from "@/lib/local-drafts/discard-terminal";
 import type { CapturedSync } from "@/lib/local-drafts/split-sync-types";
 import type { CustodyJournal, CustodySwitchSeal } from "@/lib/custody/types";
@@ -174,6 +178,7 @@ export class FieldQueueDb extends Dexie {
   switch_journals!: EntityTable<SwitchJournal, "migration_id">;
   local_originals!: EntityTable<LocalOriginal, "id">;
   original_blobs!: EntityTable<OriginalBlob, "id">;
+  original_cleanups!: EntityTable<OriginalCleanup, "id">;
   observation_drafts!: EntityTable<ObservationDraft, "id">;
   draft_original_links!: EntityTable<DraftOriginalLink, "id">;
   local_photo_state!: EntityTable<LocalPhotoState, "id">;
@@ -220,7 +225,9 @@ export class FieldQueueDb extends Dexie {
     // VLF-B: additive synchronization evidence; old stores and bytes untouched.
     this.version(6).stores({ captured_sync: "&id" });
     this.version(7).stores({ observation_discards: "&id, &operation_id, *blocked_keys" });
+    this.version(8).stores({ original_cleanups: "&id, &operation_id" });
     installDiscardFence(this);
+    installOriginalCleanupFence(this);
   }
 }
 

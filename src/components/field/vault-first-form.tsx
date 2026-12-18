@@ -357,7 +357,7 @@ function Workspace({
           {view.entries.map((e) => (
             <li key={e.id} className="rounded border p-3">
               <p className="break-all">{e.name}</p>
-              {e.original ? (
+              {e.original && e.state !== "purged" ? (
                 <VaultMediaPreview
                   owner={owner}
                   original={e.original}
@@ -371,13 +371,15 @@ function Workspace({
               ) : null}
               <p>
                 原本：
-                {e.state === "saving"
-                  ? "保存中"
-                  : e.state !== "failed" && e.original?.verification_state === "verified"
-                    ? "アプリ内に保管済み"
-                    : e.original
-                      ? "保存失敗・要確認（書込み記録あり・照合未完了）"
-                      : "保存失敗・要確認（書込み結果未確認）"}
+                {e.state === "purged"
+                  ? "外部保全後にこの端末のコピーを整理済み"
+                  : e.state === "saving"
+                    ? "保存中"
+                    : e.state !== "failed" && e.original?.verification_state === "verified"
+                      ? "アプリ内に保管済み"
+                      : e.original
+                        ? "保存失敗・要確認（書込み記録あり・照合未完了）"
+                        : "保存失敗・要確認（書込み結果未確認）"}
               </p>
               <p>
                 観察：
@@ -387,7 +389,7 @@ function Workspace({
                     ? "関連付け済み・観察は保存待ち"
                     : "関連付けは保存待ち・要確認"}
               </p>
-              {e.original ? controls(e.id) : null}
+              {e.original && e.state !== "purged" ? controls(e.id) : null}
             </li>
           ))}
         </ul>

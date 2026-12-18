@@ -147,7 +147,7 @@ afterEach(async () => {
 });
 
 it.each([1, 2])(
-  "additively upgrades frozen v%i to v7 without changing old indexes/rows or copying bytes",
+  "additively upgrades frozen v%i to v8 without changing old indexes/rows or copying bytes",
   async (version) => {
     const item = await legacy(version);
     const stores = version === 1 ? V1 : { ...V1, ...V2 };
@@ -166,7 +166,7 @@ it.each([1, 2])(
     old.close();
     const db = getQueueDb(namespace);
     await db.open();
-    expect(db.verno).toBe(7);
+    expect(db.verno).toBe(8);
     for (const [index, name] of Object.keys(stores).entries()) {
       expect(db.table(name).schema.primKey.src).toEqual(indexes[name].primary);
       expect(db.table(name).schema.indexes.map((i) => i.src)).toEqual(indexes[name].indexes);
@@ -349,7 +349,7 @@ it("upgrades frozen v3 preserving draft creation receipts, revisions, selection 
   b.close();
   const db = getQueueDb(namespace);
   await db.open();
-  expect(db.verno).toBe(7);
+  expect(db.verno).toBe(8);
   for (const [i, name] of stores.entries()) {
     expect(await db.table(name).toArray()).toEqual(records[i]);
     expect([

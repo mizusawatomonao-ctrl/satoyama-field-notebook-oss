@@ -102,6 +102,9 @@ function Workspace({ owner, token }: { owner: ActiveNamespace; token: ContextTok
     }
   };
   const allTargets = records.flatMap((record) => record.media.map((media) => ({ record, media })));
+  const exportable = allTargets.filter(
+    ({ record, media }) => !record.purgedOriginalIds?.includes(media.local_original_id),
+  );
   const eligible = allTargets.filter(({ record, media }) => canBulkSend(record, media));
   const targets = eligible.filter(({ media }) => selected.includes(media.link_operation_id));
   const bytes = targets.reduce((sum, t) => sum + t.media.original.size_bytes, 0);
@@ -160,12 +163,12 @@ function Workspace({ owner, token }: { owner: ActiveNamespace; token: ContextTok
     }
   };
   const exportAll = async () => {
-    if (controller.current || !allTargets.length) return;
+    if (controller.current || !exportable.length) return;
     const job = new AbortController();
     controller.current = job;
     setBusy(true);
     setMessage("");
-    setProgress(`書込終了：0 / ${allTargets.length}件（保存先の本人確認前）`);
+    setProgress(`書込終了：0 / ${exportable.length}件（保存先の本人確認前）`);
     try {
       // Keep the picker in this user activation, before reading any database/blob.
       const directory = await chooseExportDirectory();
@@ -173,7 +176,7 @@ function Workspace({ owner, token }: { owner: ActiveNamespace; token: ContextTok
       check();
       const write = await createExportWriter(directory, check);
       await exportBulkOriginals(owner, token, allTargets, job.signal, write, (n) =>
-        setProgress(`書込終了：${n} / ${allTargets.length}件（保存先の本人確認前）`),
+        setProgress(`書込終了：${n} / ${exportable.length}件（保存先の本人確認前）`),
       );
       check();
       setMessage(
@@ -207,6 +210,9 @@ function Workspace({ owner, token }: { owner: ActiveNamespace; token: ContextTok
                 local_original_id: m.local_original_id,
                 display_order: m.display_order,
                 receipt: m.original,
+                ...(r.purgedOriginalIds?.includes(m.local_original_id) && {
+                  local_binary: "external_custody",
+                }),
               })),
             })),
           },
@@ -249,7 +255,7 @@ function Workspace({ owner, token }: { owner: ActiveNamespace; token: ContextTok
             <button
               type="button"
               className={secondaryButtonClass}
-              disabled={busy || !!confirmation || !allTargets.length}
+              disabled={busy || !!confirmation || !exportable.length}
               onClick={() => void exportAll()}
             >
               全原本とmanifestをフォルダに書き出す
@@ -357,6 +363,8 @@ function Workspace({ owner, token }: { owner: ActiveNamespace; token: ContextTok
                       {media.original_check === "failed"
                         ? "原本照合失敗・同期保留"
                         : mediaSyncLabel(media)}
+                      {record.purgedOriginalIds?.includes(media.local_original_id) &&
+                        " ／ 端末コピー整理済み"}
                     </span>
                   </label>
                 ))}
