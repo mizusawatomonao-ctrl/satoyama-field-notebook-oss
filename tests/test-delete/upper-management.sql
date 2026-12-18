@@ -13,7 +13,8 @@ create temp table fixture (
   subject uuid, actor uuid, session uuid, binding jsonb, config jsonb,
   program uuid, survey_program uuid, site uuid, survey_site uuid, location uuid,
   blocked uuid, survey uuid, operation uuid, legacy uuid, used_survey uuid, rollback_site uuid,
-  edit_request uuid, before_edit text, leader_subject uuid, leader_actor uuid
+  edit_request uuid, before_edit text, leader_subject uuid, leader_actor uuid,
+  suspended_request uuid, suspended_digest text, before_suspension jsonb
 );
 insert into fixture(subject,session,operation,leader_subject)
   values(gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid());
@@ -148,6 +149,62 @@ reset role;
 select private.disposal_configure(1,array['upper_location','upper_program','upper_site','upper_survey'],'t0_upper_fixture_login');
 update fixture set config='{"version":1,"generation":"2","types":["upper_location","upper_program","upper_site","upper_survey"]}';
 update fixture set edit_request=gen_random_uuid();
+
+-- Preview and finalize are separate calls. Keep the session row intact while
+-- the account is suspended; compare all affected records after the refusal.
+create temp view suspension_state as
+select jsonb_build_object(
+  'survey',(select to_jsonb(s) from public.surveys s where s.id=f.survey),
+  'memberships',(select jsonb_agg(to_jsonb(m) order by m.participant_id) from public.session_memberships m where m.survey_id=f.survey),
+  'roles',(select jsonb_agg(to_jsonb(r) order by to_jsonb(r)::text) from public.site_roles r where r.site_id=f.survey_site),
+  'membership_events',(select jsonb_agg(to_jsonb(e) order by to_jsonb(e)::text) from public.session_membership_events e where e.survey_id=f.survey),
+  'creation',(select to_jsonb(o) from private.official_survey_create_operations o where o.survey_id=f.survey),
+  'origin',(select to_jsonb(o) from private.upper_cleanup_origins o where o.kind='survey' and o.target_id=f.survey),
+  'terminal',(select to_jsonb(t) from private.upper_cleanup_terminals t where t.kind='survey' and t.target_id=f.survey),
+  'tombstones',(select jsonb_agg(to_jsonb(t) order by to_jsonb(t)::text) from private.test_delete_tombstones t where t.target_id=f.survey),
+  'session',(select to_jsonb(s) from auth.sessions s where s.id=f.session)
+) state from fixture f;
+update fixture set suspended_request=gen_random_uuid();
+set local session authorization t0_upper_fixture_login;
+set local role test_delete_server;
+update fixture set suspended_digest=private.upper_cleanup(subject,'2099-01-01',binding,session,
+  'preview','survey',survey,suspended_request,null,config)->>'digest';
+reset session authorization;
+reset role;
+update fixture set before_suspension=(select state from suspension_state);
+update auth.users set banned_until=clock_timestamp()+interval '1 hour' where id=(select subject from fixture);
+set local session authorization t0_upper_fixture_login;
+set local role test_delete_server;
+do $$
+declare f record;
+begin
+  select * into f from fixture;
+  if (f.suspended_digest ~ '^[a-f0-9]{64}$') is distinct from true then
+    raise exception 'suspension case requires a successful preview';
+  end if;
+  begin
+    perform private.upper_cleanup(f.subject,'2099-01-01',f.binding,f.session,
+      'confirm','survey',f.survey,f.suspended_request,f.suspended_digest,f.config);
+    raise exception 'suspended account was permitted to finalize';
+  exception when insufficient_privilege then null;
+  end;
+end $$;
+reset session authorization;
+reset role;
+do $$
+begin
+  if (select state from suspension_state) is distinct from (select before_suspension from fixture) then
+    raise exception 'refused finalization changed the session, parent, role, provenance or terminal';
+  end if;
+end $$;
+update auth.users set banned_until=null where id=(select subject from fixture);
+
+-- The eligible parent paths also run when A and the existing disposal types
+-- are present in the same authority configuration.
+select private.disposal_configure(2,array['migrated_empty_observation','migrated_media','mixed_observation',
+  'owner_preview_only','retired_preview','upper_location','upper_program','upper_site','upper_survey'],
+  't0_upper_fixture_login');
+update fixture set config='{"version":1,"generation":"3","types":["migrated_empty_observation","migrated_media","mixed_observation","owner_preview_only","retired_preview","upper_location","upper_program","upper_site","upper_survey"]}';
 set local session authorization t0_upper_fixture_login;
 set local role test_delete_server;
 update fixture set before_edit=private.upper_cleanup(subject,'2099-01-01',binding,session,

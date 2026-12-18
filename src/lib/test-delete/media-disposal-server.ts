@@ -20,6 +20,7 @@ import { TestDeleteRejected, type createTestDeleteDb } from "./server";
 const jobSchema = z.object({
   jobId: z.uuid(),
   requestId: z.uuid(),
+  kind: z.string().optional(),
   state: z.enum(["active", "done", "unexplained_missing"]),
   started: z.boolean(),
   stopped: z.boolean(),
@@ -58,9 +59,12 @@ export function createMediaDisposalServer(
     value: Record<string, unknown>,
     signal: AbortSignal,
     verify: () => Promise<UploadIdentity>,
+    showDisposalKind: boolean,
     statusOnly = false,
   ): Promise<DeleteOutput> {
     const job = jobSchema.parse(value);
+    const previewOnly =
+      showDisposalKind && job.kind === "owner_preview_only" ? { previewOnly: true } : {};
     const unavailable: DeleteOutput = {
       status: "needs_check",
       requestId: job.requestId,
@@ -89,6 +93,7 @@ export function createMediaDisposalServer(
           requestId: job.requestId,
           checkedAt: new Date().toISOString(),
           lastConfirmedAt: job.lastConfirmedAt,
+          ...previewOnly,
         });
       }
       // Before the first start, read back the entire closure. Recovery always
@@ -129,6 +134,7 @@ export function createMediaDisposalServer(
         status: "done",
         requestId: job.requestId,
         checkedAt: completed.checkedAt,
+        ...previewOnly,
       });
     };
     const result = await (job.state === "done" ? run(signal) : db.photoLease(job.jobId, run)).catch(
@@ -146,6 +152,7 @@ export function createMediaDisposalServer(
     identity: UploadIdentity,
     signal: AbortSignal,
     verify: () => Promise<UploadIdentity>,
+    showDisposalKind: boolean,
   ): Promise<DeleteOutput | null> => {
     const mediaId = "mediaId" in input ? (input.mediaId ?? null) : null;
     if (input.action !== "confirm") {
@@ -156,7 +163,14 @@ export function createMediaDisposalServer(
           throw error;
         });
       if (existing && existing.state !== "not_found")
-        return reconcile(identity, existing, signal, verify, "statusOnly" in input);
+        return reconcile(
+          identity,
+          existing,
+          signal,
+          verify,
+          showDisposalKind,
+          "statusOnly" in input,
+        );
       if ((input.action === "inspect" && (!mediaId || "statusOnly" in input)) || !enabled)
         return mediaId ? { status: "needs_check" } : null;
       const preview = await db
@@ -209,7 +223,8 @@ export function createMediaDisposalServer(
       mediaId,
       requestId,
     );
-    if (existing.state !== "not_found") return reconcile(identity, existing, signal, verify);
+    if (existing.state !== "not_found")
+      return reconcile(identity, existing, signal, verify, showDisposalKind);
     try {
       const preview = await db.mediaDisposalUi(
         identity,
@@ -234,7 +249,7 @@ export function createMediaDisposalServer(
           expiresMs: consent.expires,
         },
       );
-      return reconcile(identity, confirmed, signal, verify);
+      return reconcile(identity, confirmed, signal, verify, showDisposalKind);
     } catch (error) {
       // A lost acceptance response leaves only a read of the same request.
       if (error instanceof TestDeleteRejected) return { status: "review_again" };

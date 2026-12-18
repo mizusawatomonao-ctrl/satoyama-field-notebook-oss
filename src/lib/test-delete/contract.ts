@@ -91,6 +91,7 @@ export const jobSchema = z
     status: z.enum(["done", "processing", "attachments_done", "needs_check"]),
     checkedAt: z.string().optional(),
     lastConfirmedAt: z.string().optional(),
+    previewOnly: z.literal(true).optional(),
   })
   .strict();
 export const cleanupItemSchema = summarySchema.extend({
@@ -150,6 +151,7 @@ export const deleteOutput = z.discriminatedUnion("status", [
       checkedAt: z.string().optional(),
       lastConfirmedAt: z.string().optional(),
       requestId: id.optional(),
+      previewOnly: z.literal(true).optional(),
     })
     .strict(),
 ]);

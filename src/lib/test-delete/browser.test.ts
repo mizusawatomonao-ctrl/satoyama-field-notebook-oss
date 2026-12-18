@@ -279,3 +279,61 @@ test("an unconfirmed local hint stays private while the server still authorizes 
     "observation_list",
   ]);
 });
+
+test("without local receipts, one unconfirmed attachment does not erase authorized history", async () => {
+  const { observationId, requestId } = target();
+  const mediaId = randomUUID();
+  const wholeRequestId = randomUUID();
+  const checkedAt = "2026-12-18T06:00:00Z";
+  const attachment = { observationId, requestId, mediaId, status: "needs_check" } as const;
+  const whole = { observationId, requestId: wholeRequestId, status: "needs_check" } as const;
+  expect(records.size).toBe(0);
+  transport
+    .mockResolvedValueOnce(Response.json({ status: "unavailable" }))
+    .mockRejectedValueOnce(new DOMException("Request expired", "TimeoutError"))
+    .mockResolvedValueOnce(
+      Response.json({
+        status: "listed",
+        items: [],
+        jobs: [attachment, whole],
+        nextCursor: null,
+        nextJobsCursor: null,
+      }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        status: "done",
+        requestId: wholeRequestId,
+        checkedAt,
+        previewOnly: true,
+      }),
+    );
+  expect(await inspectObservationReceipts(namespace, signal(), [attachment, whole])).toEqual([
+    attachment,
+    { ...whole, status: "done", checkedAt, previewOnly: true },
+  ]);
+  expect(transport.mock.calls.map((c) => JSON.parse(c[1].body))).toEqual([
+    { action: "observation_inspect", observationId, requestId, mediaId },
+    { action: "observation_inspect", observationId, requestId, mediaId, statusOnly: true },
+    { action: "observation_list", stream: "jobs" },
+    { action: "observation_inspect", observationId, requestId: wholeRequestId },
+  ]);
+});
+
+test("an individually refused job cannot retain private rows when current authorization is unavailable", async () => {
+  const { observationId, requestId } = target();
+  const onJob = vi.fn();
+  for (let call = 0; call < 3; call++) {
+    transport.mockResolvedValueOnce(Response.json({ status: "unavailable" }));
+  }
+  await expect(
+    inspectObservationReceipts(
+      namespace,
+      signal(),
+      [{ observationId, requestId, status: "needs_check" }],
+      true,
+      onJob,
+    ),
+  ).rejects.toThrow("test_delete_unavailable");
+  expect(onJob).not.toHaveBeenCalled();
+});

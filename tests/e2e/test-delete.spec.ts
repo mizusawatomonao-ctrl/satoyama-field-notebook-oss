@@ -406,6 +406,87 @@ async function seedPhotos(thumbnails = true, withVideo = false, separate = false
 
 test.describe("observation cleanup candidates", () => {
   test.use({ bundleEnabled: true, observationAdmission: true });
+
+  test("mixed A and non-A confirmation and results describe each observation's disposition", async ({
+    page,
+  }) => {
+    const { user, ids } = await seed();
+    const observedAt = "2026-12-18T00:00:00Z";
+    const records = [
+      { observationId: ids[0], name: "プレビュー整理の観察", observedAt },
+      { observationId: ids[1], name: "本文を削除する観察", observedAt },
+    ];
+    await page.route("**/api/test-delete", async (route) => {
+      const input = route.request().postDataJSON();
+      if (input.action === "observation_list") {
+        return route.fulfill({
+          json: {
+            status: "listed",
+            items: records.map((record) => ({ ...record, eligible: true })),
+            jobs: [],
+            nextCursor: null,
+            nextJobsCursor: null,
+          },
+        });
+      }
+      const record = records.find((item) => item.observationId === input.observationId);
+      expect(record).toBeDefined();
+      const a = record === records[0];
+      if (input.action === "observation_preview") {
+        return route.fulfill({
+          json: {
+            status: "preview",
+            token: "synthetic-confirmation",
+            confirmationVersion: 3,
+            summary: {
+              ...record,
+              disposal: {
+                originals: a ? 0 : 1,
+                displays: 1,
+                retired: 0,
+                wholeObservation: true,
+                migrationEvidence: false,
+                ...(a && { previewOnly: true }),
+              },
+            },
+          },
+        });
+      }
+      expect(input.action).toBe("observation_confirm");
+      return route.fulfill({
+        json: {
+          status: "done",
+          requestId: input.requestId,
+          checkedAt: observedAt,
+          ...(a && { previewOnly: true }),
+        },
+      });
+    });
+    await login(page, user.email);
+    await page.goto("/my/test-records");
+    await page.getByRole("button", { name: "表示中の削除候補をすべて選択" }).click();
+    await page.getByRole("button", { name: "選択した2件の削除内容を確認" }).click();
+    const confirmation = page.getByLabel("削除内容の確認");
+    const previewOnly = confirmation.getByRole("listitem").filter({ hasText: records[0].name });
+    await expect(previewOnly).toContainText("写真プレビュー・動画ポスター 1件を整理します");
+    await expect(previewOnly).toContainText(
+      "観察を通常の一覧から外します。本文・来歴・受領記録は残ります。",
+    );
+    await expect(previewOnly).not.toContainText("削除します");
+    await expect(
+      confirmation.getByRole("listitem").filter({ hasText: records[1].name }),
+    ).toContainText("この観察の本文と本人の修正履歴を削除します。");
+    await expect(confirmation).not.toContainText("選択した2件のサーバー上の観察本文");
+    await confirmation.getByRole("checkbox").check();
+    await confirmation.getByRole("button", { name: "確認した内容で整理する" }).click();
+    const results = page.getByRole("list", { name: "観察ごとの整理結果" });
+    await expect(results.getByRole("listitem").filter({ hasText: records[0].name })).toContainText(
+      "観察を通常の一覧から外しました。本文・来歴・受領記録は残っています。",
+    );
+    await expect(results.getByRole("listitem").filter({ hasText: records[1].name })).toContainText(
+      "観察本文と対象の添付・修正履歴を削除しました。",
+    );
+  });
   test("shows a newly admitted bundle before completion and rechecks its same request", async ({
     page,
   }) => {

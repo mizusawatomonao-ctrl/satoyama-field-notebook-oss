@@ -10,6 +10,7 @@ import {
   type ObservationDeleteInput,
   type DeleteOutput,
   type DeleteJob,
+  type DeleteCursor,
   type ConfirmationVersion,
 } from "./contract";
 
@@ -52,7 +53,7 @@ async function call(
     headers: {
       ...headers,
       "Content-Type": "application/json",
-      ...(bundle && { [cleanupStatusVersionHeader]: "1" }),
+      ...(bundle && { [cleanupStatusVersionHeader]: "2" }),
     },
     body: JSON.stringify(bundle ? { ...input, action: `observation_${input.action}` } : input),
     signal: AbortSignal.any([context.signal, AbortSignal.timeout(45_000)]),
@@ -71,7 +72,12 @@ export function ownerDeleteCall(
 ) {
   return withNativeMediaContext(namespace, signal, async (context) => {
     const result = await call(context, input, bundle);
-    if (bundle && input.action === "inspect" && result.status === "not_registered") {
+    if (
+      bundle &&
+      input.action === "inspect" &&
+      !("statusOnly" in input) &&
+      result.status === "not_registered"
+    ) {
       if ("mediaId" in input && input.mediaId)
         await syncedDerivativeCache.allow(namespace, input.mediaId);
       else await syncedDerivativeCache.fenceObservation(namespace, input.observationId, false);
@@ -169,6 +175,7 @@ export async function inspectReceipts(
   includeLocal = true,
   bundle = false,
   onJob?: (job: DeleteJob) => void,
+  cursor?: DeleteCursor,
 ) {
   // Never render a durable receipt as success. Current Auth/binding/Session must
   // obtain the status from the limited server reader on every load.
@@ -196,33 +203,48 @@ export async function inspectReceipts(
   const jobs = new Map<string, DeleteJob>();
   for (const value of receipts.values()) {
     const indexEntry = listed.get(value.requestId);
-    const result = await ownerDeleteCall(
+    let result = await ownerDeleteCall(
       namespace,
       signal,
       { action: "inspect", ...value },
       bundle,
-    ).catch(async (error: unknown) => {
-      // If the long request loses its response, keep only history whose exact
-      // request can still be read by the current owner. This read has no executor.
-      if (!bundle || !indexEntry || signal.aborted) throw error;
-      return ownerDeleteCall(
+    ).catch((error: unknown) => {
+      if (!bundle || signal.aborted) throw error;
+      return null;
+    });
+    if ((!result || result.status === "unavailable") && bundle && indexEntry) {
+      signal.throwIfAborted();
+      // This retry only reads the same request. It cannot resume its work.
+      result = await ownerDeleteCall(
         namespace,
         signal,
         { action: "inspect", ...value, statusOnly: true },
         true,
-      );
-    });
-    if (result.status === "unavailable") {
-      if (!bundle || indexEntry) throw new Error("test_delete_unavailable");
-      // A local-only receipt can name a refused target. Independently
-      // revalidate the current owner before retaining the authorized list.
+      ).catch(() => null);
+    }
+    if (!result || result.status === "unavailable") {
+      if (!bundle) throw new Error("test_delete_unavailable");
+      signal.throwIfAborted();
+      // Recheck the current identity independently of the failed job. A local
+      // hint is never enough to disclose a target, even when this check succeeds.
       const currentList = await ownerDeleteCall(
         namespace,
         signal,
-        { action: "list", stream: "jobs" },
+        { action: "list", stream: "jobs", ...(cursor && { cursor }) },
         true,
       );
       if (currentList.status !== "listed") throw new Error("test_delete_unavailable");
+      if (indexEntry) {
+        if (
+          !currentList.jobs.some(
+            (job) => job.requestId === value.requestId && sameTarget(job, value),
+          )
+        )
+          throw new Error("test_delete_unavailable");
+        const job = { ...value, status: "needs_check" as const };
+        jobs.set(job.requestId, job);
+        onJob?.(job);
+      }
       continue;
     }
     const persisted = "requestId" in result ? result.requestId : undefined;
@@ -244,6 +266,7 @@ export async function inspectReceipts(
           ? result.status
           : "needs_check",
       ...("checkedAt" in result && result.checkedAt ? { checkedAt: result.checkedAt } : {}),
+      ...("previewOnly" in result && result.previewOnly ? { previewOnly: true as const } : {}),
       ...("lastConfirmedAt" in result && result.lastConfirmedAt
         ? { lastConfirmedAt: result.lastConfirmedAt }
         : {}),
@@ -275,4 +298,5 @@ export const inspectObservationReceipts = (
   jobs: DeleteJob[],
   includeLocal = true,
   onJob?: (job: DeleteJob) => void,
-) => inspectReceipts(namespace, signal, jobs, includeLocal, true, onJob);
+  cursor?: DeleteCursor,
+) => inspectReceipts(namespace, signal, jobs, includeLocal, true, onJob, cursor);
