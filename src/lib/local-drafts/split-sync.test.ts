@@ -1209,3 +1209,342 @@ it("holds a finalized original when the regular writers detached it from another
   expect(await listDraftOriginals(owner, draft!.draft_id, true)).toEqual([detached.link]);
   expect(await db().original_blobs.count()).toBe(2);
 });
+
+import sharp from "sharp";
+import { deliver, DeliveryError, type DeliveryDependencies } from "@/lib/media/delivery/protocol";
+import { DerivativeCacheStore } from "@/lib/media/derivative-cache-store";
+import { SyncedDerivativeCache } from "@/lib/media/synced-derivative-cache";
+import * as l3Native from "@/lib/media/native-v2/browser";
+import * as l3Inventory from "@/lib/media/original-custody/browser";
+import * as l3Authorization from "@/lib/original-vault/custody-authorization";
+import {
+  getLocalOriginal,
+  getPurgedOriginal,
+  parseLocalOriginalId,
+} from "@/lib/original-vault/vault";
+import { FieldQueueDb } from "@/lib/queue/db";
+import {
+  cancelOriginalCleanup,
+  checkCleanupFiles,
+  finishOriginalCleanup,
+  inspectOriginalCleanup,
+  prepareOriginalCleanup,
+} from "@/lib/original-vault/cleanup";
+
+async function cleanupFixture(mime: "image/jpeg" | "video/mp4", retired = false) {
+  const draft = await capture([mime]);
+  await capture(["image/jpeg"]); // Another unprotected local record must remain.
+  const f = fixture(),
+    engine = new SplitSync(owner, f.deps);
+  await engine.syncBody(draft.draft_id);
+  const source = (await getCapturedSync(owner, token(), draft.draft_id)).sync!.media[0];
+  await engine.sendMedia(draft.draft_id, [source.link_operation_id]);
+  const original = (await readLocalCustodyInventory(owner, token())).find(
+    (row) => row.id === source.local_original_id,
+  )!.original!;
+  const [relation] = original.associations;
+  const key = namespacedRecordId(owner, original.id);
+  const binary = (await db().original_blobs.get(key))!;
+  const account = crypto.randomUUID();
+  const signal = new AbortController().signal;
+  let admitted = true;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(null, { status: admitted ? 204 : 403 })),
+  );
+  vi.spyOn(l3Native, "withNativeMediaContext").mockImplementation(
+    async (_owner, boundSignal, run) =>
+      run({
+        token: token(),
+        signal: boundSignal,
+        assertCurrent: () => boundSignal.throwIfAborted(),
+        headers: async () => ({}),
+      } as l3Native.NativeMediaContext),
+  );
+  vi.spyOn(l3Authorization, "confirmLocalCustody").mockResolvedValue(undefined);
+  const row = {
+    id: relation.media,
+    observation: relation.observation,
+    survey: relation.survey,
+    lineage: "native" as const,
+    availability: retired ? ("server_original_retired" as const) : ("catalog_present" as const),
+    holds: [] as ("reference" | "operation")[],
+    sha256: original.digest.value,
+    size: original.size,
+    mime,
+    derivatives: [mime === "video/mp4" ? ("poster" as const) : ("thumbnail" as const)],
+    label: null,
+    observedAt: "2026-11-09",
+    name: null,
+    metadata: null,
+    width: 640,
+    height: 480,
+    durationMs: 1000,
+  };
+  vi.spyOn(l3Inventory, "readInventory").mockImplementation(async () => [row]);
+  vi.spyOn(l3Inventory, "metadataReview").mockReturnValue({ state: "stored", evidence: null });
+  const derivative = vi.spyOn(l3Inventory, "verifyDerivative").mockResolvedValue({
+    kind: row.derivatives[0],
+    version: 1,
+    sha256: "a".repeat(64),
+    checkedAt: new Date().toISOString(),
+  });
+  const file = new File(
+    [await binary.blob.arrayBuffer()],
+    binary.blob.type.startsWith("video") ? "picked.mp4" : "picked.jpg",
+    {
+      type: mime,
+    },
+  );
+  const backup = makeLocalCustodyManifest(crypto.randomUUID(), "外部バックアップ", [original], {
+    [original.id]: {
+      ...pendingResult,
+      source: "verified",
+      transfer: "written",
+      readback: "match",
+      checkedAt: new Date().toISOString(),
+      externalFilename: file.name,
+    },
+  });
+  const manifest = new File([JSON.stringify(backup)], "manifest.json", {
+    type: "application/json",
+  });
+  return {
+    f,
+    engine,
+    source,
+    original,
+    key,
+    binary,
+    account,
+    signal,
+    file,
+    manifest,
+    row,
+    derivative,
+    deny: () => {
+      admitted = false;
+    },
+  };
+}
+
+it.each([
+  ["image/jpeg", false],
+  ["video/mp4", true],
+] as const)(
+  "L3 keeps the %s receipt, rejects a current parallel Blob writer and purges only the proven copy",
+  async (mime, retired) => {
+    const f = await cleanupFixture(mime, retired);
+    try {
+      const operation = await prepareOriginalCleanup(
+        owner,
+        token(),
+        f.account,
+        f.original,
+        f.signal,
+      );
+      expect((await inspectOriginalCleanup(owner, token(), f.original.id, operation))?.phase).toBe(
+        "prepared",
+      );
+      const otherTab = new FieldQueueDb(db().name);
+      try {
+        const replacement = new Blob([new Uint8Array(f.binary.blob.size)], { type: mime });
+        await expect(
+          otherTab.original_blobs.put({ ...f.binary, blob: replacement }),
+        ).rejects.toThrow();
+        await expect(otherTab.original_blobs.clear()).rejects.toThrow();
+      } finally {
+        otherTab.close();
+      }
+      const proof = await checkCleanupFiles(
+        token(),
+        f.account,
+        f.original,
+        operation,
+        f.manifest,
+        f.file,
+        f.signal,
+      );
+      expect((await finishOriginalCleanup(proof, f.signal))?.phase).toBe("purged");
+      await expect(finishOriginalCleanup(proof, f.signal)).rejects.toThrow();
+      closeQueueDatabasesForTests();
+      expect((await inspectOriginalCleanup(owner, token(), f.original.id, operation))?.phase).toBe(
+        "purged",
+      );
+      expect(await db().original_blobs.get(f.key)).toBeUndefined();
+      expect(await db().original_blobs.count()).toBe(1);
+      const id = parseLocalOriginalId(f.original.id);
+      expect(await getLocalOriginal(owner, id)).toBeNull();
+      // Use the existing display reader and delivery protocol after the real
+      // Vault purge. Only the identity, DB and Storage providers are fixtures.
+      const [relation] = f.original.associations;
+      const kind = mime === "video/mp4" ? "poster" : "thumbnail";
+      const pixels = {
+        create: { width: 8, height: 6, channels: 3 as const, background: "#42875f" },
+      };
+      const webp = Uint8Array.from(await sharp(pixels).webp().toBuffer());
+      const authorization = "Bearer synthetic-owner";
+      const identity = {
+        subject: f.account,
+        binding: owner.binding_id,
+        anonymous: false,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      };
+      const finalAuthorization = vi.fn(async () => {});
+      const delivery: DeliveryDependencies = {
+        verify: async (request) => {
+          if (request.headers.get("authorization") !== authorization) throw new DeliveryError(404);
+          return identity;
+        },
+        accountActive: async () => {},
+        db: {
+          async resolve(caller, selection) {
+            if (
+              caller !== identity ||
+              selection.media !== relation.media ||
+              selection.objectClass !== kind ||
+              selection.version !== 1
+            )
+              throw new DeliveryError(404);
+            return {
+              request_id: crypto.randomUUID(),
+              storage_bucket: "v2-media",
+              storage_path: `fixture/${kind}.webp`,
+            };
+          },
+          finalize: finalAuthorization,
+          discard: async () => {},
+        },
+        prepare: async () =>
+          new Response(webp, {
+            headers: { "Content-Type": "image/webp", "Content-Length": String(webp.length) },
+          }),
+        register: () => () => {},
+      };
+      const transport: typeof fetch = async (input, init) =>
+        deliver(
+          new Request(new URL(String(input), "https://app.test"), init),
+          relation.media,
+          delivery,
+        );
+      const store = new DerivativeCacheStore(`l3-display-${crypto.randomUUID()}`);
+      const reader = new SyncedDerivativeCache(store);
+      try {
+        await l3Native.withNativeMediaContext(owner, f.signal, async (context) => {
+          const load = (headers: Record<string, string>) =>
+            reader.load(context, relation.media, kind, 1, headers, transport, relation.observation);
+          await expect(load({})).rejects.toMatchObject({ status: 404 });
+          const url = await load({ Authorization: authorization });
+          expect(finalAuthorization).toHaveBeenCalledOnce();
+          expect(reader.ownsUrl(url)).toBe(true);
+          const shown = (await import("node:buffer")).resolveObjectURL(url)!;
+          const decoded = await sharp(Buffer.from(await shown.arrayBuffer()))
+            .raw()
+            .toBuffer({
+              resolveWithObject: true,
+            });
+          expect(decoded.info).toMatchObject({ width: 8, height: 6 });
+        });
+      } finally {
+        reader.dispose();
+        await store.delete();
+      }
+      expect((await getPurgedOriginal(owner, id))?.checksum_sha256).toBe(f.original.digest.value);
+      expect(
+        (await readLocalCustodyInventory(owner, token())).find((row) => row.id === id)
+          ?.availability,
+      ).toBe("purged");
+      await f.engine.sendMedia(f.original.associations[0].draft, [f.source.link_operation_id]);
+      expect(f.f.upload).toHaveBeenCalledTimes(1);
+      const custody = await inventoryCustody(owner, token(), async () => owner);
+      expect(custody.unresolved_original_ids).not.toContain(f.key);
+      expect(custody.unresolved_original_ids).toHaveLength(1);
+      const exported = await prepareCustodyExport(
+        owner,
+        token(),
+        async () => owner,
+        crypto.randomUUID(),
+      );
+      expect(exported.some((item) => item.record_id === f.key)).toBe(false);
+      const journal = (await db().custody_journals.toArray())[0];
+      expect(JSON.parse(journal.manifest_json!).original_cleanup_evidence[0]).toMatchObject({
+        record_id: f.key,
+        operation_id: operation,
+        reason: "purged_after_external_custody",
+      });
+      await expect(db().original_blobs.put(f.binary)).rejects.toThrow();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it("L3 holds wrong or incomplete external evidence, revocation, and an incomplete terminal transaction", async () => {
+  const f = await cleanupFixture("image/jpeg");
+  try {
+    f.row.holds.push("reference");
+    await expect(
+      prepareOriginalCleanup(owner, token(), f.account, f.original, f.signal),
+    ).rejects.toThrow();
+    f.row.holds.length = 0;
+    const op = await prepareOriginalCleanup(owner, token(), f.account, f.original, f.signal);
+    const wrongFile = new File([new Uint8Array(f.file.size)], f.file.name, { type: f.file.type });
+    const incomplete = new File(["{}"], "manifest.json");
+    await expect(
+      checkCleanupFiles(token(), f.account, f.original, op, f.manifest, wrongFile, f.signal),
+    ).rejects.toThrow();
+    await expect(
+      checkCleanupFiles(token(), f.account, f.original, op, incomplete, f.file, f.signal),
+    ).rejects.toThrow();
+    const aborted = AbortSignal.abort();
+    await expect(
+      checkCleanupFiles(token(), f.account, f.original, op, f.manifest, f.file, aborted),
+    ).rejects.toThrow();
+    const proof = await checkCleanupFiles(
+      token(),
+      f.account,
+      f.original,
+      op,
+      f.manifest,
+      f.file,
+      f.signal,
+    );
+    const nativePut = IDBObjectStore.prototype.put;
+    const failedWrite = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+      this: IDBObjectStore,
+      value,
+      key,
+    ) {
+      if (this.name === "original_cleanups" && value?.phase === "purged")
+        throw new Error("fixture terminal write interruption");
+      return key === undefined ? nativePut.call(this, value) : nativePut.call(this, value, key);
+    });
+    try {
+      await expect(finishOriginalCleanup(proof, f.signal)).rejects.toThrow();
+    } finally {
+      failedWrite.mockRestore();
+    }
+    expect(await db().original_blobs.get(f.key)).toBeDefined();
+    expect((await inspectOriginalCleanup(owner, token(), f.original.id, op))?.phase).toBe(
+      "prepared",
+    );
+    const again = await checkCleanupFiles(
+      token(),
+      f.account,
+      f.original,
+      op,
+      f.manifest,
+      f.file,
+      f.signal,
+    );
+    f.deny();
+    await expect(finishOriginalCleanup(again, f.signal)).rejects.toThrow();
+    const other = { ...owner, installation_id: crypto.randomUUID() };
+    await expect(inspectOriginalCleanup(other, token(), f.original.id, op)).rejects.toThrow();
+    await cancelOriginalCleanup(owner, token(), f.original.id, op);
+    expect(await db().original_blobs.get(f.key)).toBeDefined();
+    expect(await db().original_cleanups.count()).toBe(0);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

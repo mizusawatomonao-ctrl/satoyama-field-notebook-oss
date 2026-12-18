@@ -30,7 +30,7 @@ const V4 = {
   draft_commits: "&id, &*operation_keys",
 };
 
-it("v6 to v7 adds only the discard ledger, preserves all 13 stores, and rolls back a failed upgrade", async () => {
+it("v6 to v8 adds the discard and original cleanup ledgers, preserves all 13 stores, and rolls back a failed upgrade", async () => {
   old.close();
   const frozen = new Dexie(getQueueDb(owner).name);
   connections.push(frozen);
@@ -74,7 +74,7 @@ it("v6 to v7 adds only the discard ledger, preserves all 13 stores, and rolls ba
   frozen.close();
   const upgraded = getQueueDb(owner);
   await upgraded.open();
-  expect(upgraded.verno).toBe(7);
+  expect(upgraded.verno).toBe(8);
   for (const table of before) {
     expect(await upgraded.table(table.name).toArray()).toEqual(table.rows);
     expect([
@@ -267,7 +267,7 @@ afterEach(async () => {
   closeQueueDatabasesForTests();
 });
 
-it("v4 to v7 preserves every index, prepared operation identity, namespace, TUS and both original byte copies", async () => {
+it("v4 to v8 preserves every index, prepared operation identity, namespace, TUS and both original byte copies", async () => {
   const records = await Promise.all(Object.keys(V4).map((name) => old.table(name).toArray()));
   const schemas = Object.keys(V4).map((name) => ({
     primary: old.table(name).schema.primKey.src,
@@ -276,7 +276,7 @@ it("v4 to v7 preserves every index, prepared operation identity, namespace, TUS 
   old.close();
   const db = getQueueDb(owner);
   await db.open();
-  expect(db.verno).toBe(7);
+  expect(db.verno).toBe(8);
   for (const [i, name] of Object.keys(V4).entries()) {
     expect(await db.table(name).toArray()).toEqual(records[i]);
     expect(db.table(name).schema.primKey.src).toBe(schemas[i].primary);
@@ -334,7 +334,7 @@ it("v4 aborted additive upgrade rolls back stores and preserves bytes and operat
   await getQueueDb(owner).open();
   expect(await getQueueDb(owner).custody_journals.count()).toBe(0);
 });
-it("v5 to v7 is metadata-only and rolls back atomically on upgrade failure", async () => {
+it("v5 to v8 is metadata-only and rolls back atomically on upgrade failure", async () => {
   old.close();
   const v5 = new Dexie(old.name);
   connections.push(v5);
@@ -373,7 +373,7 @@ it("v5 to v7 is metadata-only and rolls back atomically on upgrade failure", asy
   v5.close();
   const upgraded = getQueueDb(owner);
   await upgraded.open();
-  expect(upgraded.verno).toBe(7);
+  expect(upgraded.verno).toBe(8);
   for (const t of before) {
     expect(await upgraded.table(t.name).toArray()).toEqual(t.rows);
     expect(upgraded.table(t.name).schema.indexes.map((i) => i.src)).toEqual(t.indexes);

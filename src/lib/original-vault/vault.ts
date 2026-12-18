@@ -15,6 +15,7 @@ import {
   type ActiveNamespace,
 } from "@/lib/queue/db";
 import type { OriginalBlob, LocalOriginal, LocalOriginalId, OriginalReceipt } from "./types";
+import { readCleanup } from "./cleanup-terminal";
 
 export type OriginalVaultErrorCode =
   | "INVALID_INPUT"
@@ -255,6 +256,7 @@ export async function saveLocalOriginal(
 export async function getLocalOriginal(
   namespace: ActiveNamespace,
   localId: LocalOriginalId,
+  custody?: { cleanupOperation?: string },
 ): Promise<{ original: LocalOriginal; blob: Blob; thumbnail?: OriginalBlob["thumbnail"] } | null> {
   parseLocalOriginalId(localId);
   return withVault(namespace, "READ_FAILED", async (db, owner) => {
@@ -263,7 +265,20 @@ export async function getLocalOriginal(
       await validateDiscardTerminals(db, owner);
       const original = await db.local_originals.get(id);
       const binary = await db.original_blobs.get(id);
-      if (!original && !binary) return null;
+      if (!original && !binary) {
+        if (await db.original_cleanups.get(id)) throw new OriginalVaultError("INTEGRITY");
+        return null;
+      }
+      if (original && ownsOriginal(original, owner)) {
+        const terminal = await readCleanup(db, owner, original, binary);
+        if (terminal?.phase === "purged") return null;
+        if (
+          custody &&
+          terminal?.phase === "prepared" &&
+          custody.cleanupOperation !== terminal.operation_id
+        )
+          throw new OriginalVaultError("CONFLICT");
+      }
       if (
         !original ||
         !binary ||
@@ -281,6 +296,20 @@ export async function getLocalOriginal(
       };
     });
   });
+}
+
+/** Historical receipt for a verified intentional absence. Other missing
+ * binaries retain the existing integrity error in getLocalOriginal. */
+export async function getPurgedOriginal(namespace: ActiveNamespace, localId: LocalOriginalId) {
+  return withVault(namespace, "READ_FAILED", (db, owner) =>
+    db.transaction("r", db.tables, async () => {
+      const id = namespacedRecordId(owner, localId);
+      const receipt = await db.local_originals.get(id);
+      if (!receipt || !ownsOriginal(receipt, owner)) return null;
+      const terminal = await readCleanup(db, owner, receipt, await db.original_blobs.get(id));
+      return terminal?.phase === "purged" ? receipt : null;
+    }),
+  );
 }
 
 /** Metadata only, always scoped to the current binding. Does not decode or hash photos. */

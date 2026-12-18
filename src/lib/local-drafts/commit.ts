@@ -66,20 +66,27 @@ function equal(a: unknown, b: unknown): boolean {
   // Only schema-parsed or locally constructed, fixed-order metadata reach here.
   return JSON.stringify(a) === JSON.stringify(b);
 }
-async function originalRecord(db: FieldQueueDb, owner: ActiveNamespace, localId: LocalOriginalId) {
+async function originalRecord(
+  db: FieldQueueDb,
+  owner: ActiveNamespace,
+  localId: LocalOriginalId,
+  allowPurged = false,
+) {
   // IDs read from persistent associations are evidence, not trusted caller input.
   try {
     parseLocalOriginalId(localId);
   } catch {
     throw new OriginalVaultError("INTEGRITY");
   }
-  const row = await requireDraftOriginal(db, owner, localId).catch((error) => {
+  const row = await requireDraftOriginal(db, owner, localId, allowPurged).catch((error) => {
     if (error instanceof OriginalVaultError && error.code === "INVALID_INPUT")
       throw new OriginalVaultError("INTEGRITY");
     throw error;
   });
   const binary = await db.original_blobs.get(row.id);
-  integrity(binary?.blob instanceof Blob);
+  // requireDraftOriginal has already verified the immutable terminal when
+  // recovering metadata for an intentionally absent binary.
+  if (!allowPurged || binary !== undefined) integrity(binary?.blob instanceof Blob);
   integrity(
     row.storage_state === "saved" && Number.isSafeInteger(row.size_bytes) && row.size_bytes > 0,
   );
@@ -138,12 +145,17 @@ export function validateDraftOriginalLink(
     integrity(link.active_original_key === undefined && link.active_order_key === undefined);
   }
 }
-async function selections(db: FieldQueueDb, owner: ActiveNamespace, row: ObservationDraft) {
+async function selections(
+  db: FieldQueueDb,
+  owner: ActiveNamespace,
+  row: ObservationDraft,
+  allowPurged = false,
+) {
   const links = await readDraftLinks(db, owner, row.draft_id);
   const selected: Omit<DraftMediaOperation, "media_client_sync_id">[] = [];
   for (const link of links) {
     validateDraftOriginalLink(link, owner, row);
-    const original = await originalRecord(db, owner, link.local_original_id);
+    const original = await originalRecord(db, owner, link.local_original_id, allowPurged);
     if (link.detached_at !== null) continue;
     integrity(link.display_order <= 1000);
     const payload: MediaPayload = {
@@ -191,6 +203,7 @@ async function access<T>(
         db.local_photo_state,
         db.local_originals,
         db.original_blobs,
+        db.original_cleanups,
         db.draft_commits,
         db.queue_items,
         db.custody_journals,
@@ -483,7 +496,7 @@ export async function readDraftRecoverySnapshot(
   const seenOriginals = new Set<string>();
   for (const row of drafts) {
     validateDraft(row, owner);
-    const { links, selected } = await selections(db, owner, row);
+    const { links, selected } = await selections(db, owner, row, true);
     validateV2Capture(row, links);
     for (const link of links) {
       seenLinks.add(link.id);
@@ -521,7 +534,7 @@ export async function readDraftRecoverySnapshot(
     if (key.startsWith(prefix)) integrity(originals.some((row) => row.id === key));
   }
   for (const original of originals) {
-    await originalRecord(db, owner, original.local_id);
+    await originalRecord(db, owner, original.local_id, true);
     if (seenOriginals.has(original.id)) continue;
     const photo = await db.local_photo_state.get(original.id);
     integrity(
@@ -551,7 +564,7 @@ export async function readDraftRecoverySnapshot(
           photo.revision >= 0 &&
           Number.isSafeInteger(photo.updated_at),
       );
-      await originalRecord(db, owner, photo.local_original_id);
+      await originalRecord(db, owner, photo.local_original_id, true);
     }
   }
   return { drafts: recovered, unlinked };

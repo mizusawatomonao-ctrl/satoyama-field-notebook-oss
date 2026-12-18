@@ -17,6 +17,7 @@ import type { LocalOriginal, OriginalReceiptRoute } from "@/lib/original-vault/t
 import {
   ensureCurrent,
   getLocalOriginal,
+  getPurgedOriginal,
   listLocalOriginals,
   OriginalVaultError,
   verifyLocalOriginal,
@@ -28,7 +29,7 @@ export interface CaptureEntry {
   order: number;
   name: string;
   original: LocalOriginal | null;
-  state: "saving" | "failed" | "stored" | "linked";
+  state: "saving" | "failed" | "stored" | "linked" | "purged";
   selection_id?: string;
 }
 /** Transient selection evidence only: never a Vault receipt or custody release. */
@@ -233,15 +234,17 @@ export class V2Recorder {
         continue;
       }
       const saved = await getLocalOriginal(this.owner, entry.original.local_id);
+      const purged = saved ? null : await getPurgedOriginal(this.owner, entry.original.local_id);
       this.assert();
       const linked = recovery.drafts.some((d) =>
         d.links.some((l) => l.link_operation_id === entry.operation_id && l.detached_at === null),
       );
       entries.push({
         ...entry,
-        original: saved?.original ?? null,
-        state:
-          saved?.original.verification_state === "verified"
+        original: saved?.original ?? purged,
+        state: purged
+          ? "purged"
+          : saved?.original.verification_state === "verified"
             ? linked
               ? "linked"
               : "stored"
@@ -416,15 +419,17 @@ export class V2Recorder {
       const entries: CaptureEntry[] = [];
       for (const link of links) {
         const saved = await getLocalOriginal(this.owner, link.local_original_id);
+        const receipt =
+          saved?.original ?? (await getPurgedOriginal(this.owner, link.local_original_id));
         this.assert();
-        if (!saved) throw new OriginalVaultError("READ_FAILED");
+        if (!receipt) throw new OriginalVaultError("READ_FAILED");
         entries.push({
-          id: saved.original.local_id,
+          id: receipt.local_id,
           operation_id: link.link_operation_id,
           order: link.display_order,
-          name: saved.original.original_filename ?? "原本",
-          original: saved.original,
-          state: "linked",
+          name: receipt.original_filename ?? "原本",
+          original: receipt,
+          state: saved ? "linked" : "purged",
         });
       }
       this.publish({ draft: fresh, entries });

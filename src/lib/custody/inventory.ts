@@ -5,6 +5,7 @@ import { bindingKey, installationRuntime, sameBinding } from "@/lib/installation
 import { readDraftRecoverySnapshot } from "@/lib/local-drafts/commit";
 import { validateCapturedSync } from "@/lib/local-drafts/split-sync-store";
 import { ownsOriginal, OriginalVaultError } from "@/lib/original-vault/vault";
+import { readCleanup, type OriginalCleanup } from "@/lib/original-vault/cleanup-terminal";
 import {
   namespacedRecordId,
   sameNamespace,
@@ -178,6 +179,14 @@ export async function readCustodyInventory(db: FieldQueueDb, owner: ActiveNamesp
     isolatedQueueIds,
     allowSynced: true,
   });
+  const originalCleanups: OriginalCleanup[] = [];
+  for (const terminal of scoped(await db.original_cleanups.toArray(), owner)) {
+    const source = originals.find((row) => row.id === terminal.id);
+    integrity(source);
+    const validated = await readCleanup(db, owner, source, await db.original_blobs.get(source.id));
+    integrity(validated);
+    originalCleanups.push(validated);
+  }
   const captured = scoped(await db.captured_sync.toArray(), owner);
   for (const row of captured) {
     const source = recovery.drafts.find((d) => d.draft.id === row.id);
@@ -318,9 +327,12 @@ export async function readCustodyInventory(db: FieldQueueDb, owner: ActiveNamesp
   const unresolvedOriginalIds = originals
     .filter((row) => !isolatedOriginalIds.has(row.id) && !retentionOriginalIds.includes(row.id))
     .map((row) => row.id);
-  const pendingJournalIds = journals
-    .filter((row) => row.phase === "prepared" || row.phase === "trash_marked")
-    .map((row) => row.id);
+  const pendingJournalIds = [
+    ...journals
+      .filter((row) => row.phase === "prepared" || row.phase === "trash_marked")
+      .map((row) => row.id),
+    ...originalCleanups.filter((row) => row.phase === "prepared").map((row) => row.id),
+  ];
   const unresolvedSwitchIds = switchJournals
     .filter((row) => row.phase !== "committed")
     .map((row) => row.migration_id);
@@ -342,6 +354,7 @@ export async function readCustodyInventory(db: FieldQueueDb, owner: ActiveNamesp
     ...(captured.length ? { captured } : {}),
     queue,
     originals,
+    ...(originalCleanups.length ? { originalCleanups } : {}),
     photos,
     draftRows,
     links,
@@ -362,6 +375,7 @@ export async function readCustodyInventory(db: FieldQueueDb, owner: ActiveNamesp
     captured,
     queue,
     originals,
+    originalCleanups,
     photos,
     recovery,
     journals,

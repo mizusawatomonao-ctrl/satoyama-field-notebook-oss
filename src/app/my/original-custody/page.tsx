@@ -76,6 +76,7 @@ export default async function OriginalCustodyPage() {
         device={local}
         rescue={rescue}
         canGenerate={nativeThumbnailAllowed(user.id)}
+        cleanup={local && server && process.env.LOCAL_ORIGINAL_CLEANUP_ENABLED === "true"}
       />
     </Page>
   );

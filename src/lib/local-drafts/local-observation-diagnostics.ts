@@ -5,6 +5,7 @@ import { bindingKey, installationRuntime, sameBinding } from "@/lib/installation
 import { ObservationSaveStore } from "@/lib/media/native-v2/observation-save-store";
 import { batchSchema } from "@/lib/media/native-v2/observation-save";
 import { OriginalVaultError, ownsOriginal, withVault } from "@/lib/original-vault/vault";
+import { readCleanup } from "@/lib/original-vault/cleanup-terminal";
 import { namespacedRecordId, sameNamespace, type ActiveNamespace } from "@/lib/queue/db";
 
 export interface LocalObservationDiagnostic {
@@ -17,7 +18,13 @@ export interface LocalObservationDiagnostic {
   localState: string;
   bodyState: string;
   serverId: string | null;
-  media: { localId: string; state: string; blobPresent: boolean | null; history: boolean }[];
+  media: {
+    localId: string;
+    state: string;
+    blobPresent: boolean | null;
+    history: boolean;
+    localCopyPurged?: true;
+  }[];
   queue: { localId: string; state: string; disposition: string; blobPresent: boolean }[];
   custodyPending: boolean;
 }
@@ -165,40 +172,46 @@ export async function readLocalObservationDiagnostics(
               ? state(sidecar.body_state, ["pending", "syncing", "uncertain", "refused", "synced"])
               : "unverified",
             serverId: safeId(sidecar?.observation_server_id),
-            media: selected.map((link) => {
-              const original = originalMetadata.find((r) => r.id === link.original_key);
-              if (
-                !safeId(link.local_original_id) ||
-                link.original_key !== namespacedRecordId(owner, link.local_original_id) ||
-                !original ||
-                original.local_id !== link.local_original_id
-              )
-                throw new Error();
-              const media = sidecar?.media.find(
-                (m) => m.link_operation_id === link.link_operation_id,
-              );
-              return {
-                localId: link.local_original_id,
-                state: media
-                  ? state(media.state, [
-                      "unsent",
-                      "sending",
-                      "uncertain",
-                      "refused",
-                      "finalized",
-                      "deleted",
-                    ])
-                  : "unverified",
-                blobPresent: originals.has(link.original_key),
-                history:
-                  !!media &&
-                  (media.consented_at !== null ||
-                    !!media.intent ||
-                    !!media.reservation ||
-                    !!media.receipt ||
-                    !!media.resume_requests?.length),
-              };
-            }),
+            media: await Promise.all(
+              selected.map(async (link) => {
+                const original = originalMetadata.find((r) => r.id === link.original_key);
+                if (
+                  !safeId(link.local_original_id) ||
+                  link.original_key !== namespacedRecordId(owner, link.local_original_id) ||
+                  !original ||
+                  original.local_id !== link.local_original_id
+                )
+                  throw new Error();
+                const media = sidecar?.media.find(
+                  (m) => m.link_operation_id === link.link_operation_id,
+                );
+                return {
+                  localId: link.local_original_id,
+                  state: media
+                    ? state(media.state, [
+                        "unsent",
+                        "sending",
+                        "uncertain",
+                        "refused",
+                        "finalized",
+                        "deleted",
+                      ])
+                    : "unverified",
+                  blobPresent: originals.has(link.original_key),
+                  ...(!originals.has(link.original_key) &&
+                  (await readCleanup(db, owner, original))?.phase === "purged"
+                    ? { localCopyPurged: true as const }
+                    : {}),
+                  history:
+                    !!media &&
+                    (media.consented_at !== null ||
+                      !!media.intent ||
+                      !!media.reservation ||
+                      !!media.receipt ||
+                      !!media.resume_requests?.length),
+                };
+              }),
+            ),
             queue: [],
             custodyPending: journals.some(
               (j) =>

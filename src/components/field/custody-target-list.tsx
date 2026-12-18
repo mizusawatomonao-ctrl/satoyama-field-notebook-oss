@@ -60,6 +60,8 @@ export function availabilityNotice(target: CustodyTarget) {
       server_original_retired: "サーバー原本は退役済みです。原本は外部保管先をご確認ください",
     }[target.row.availability];
   }
+  if (target.row.availability === "purged")
+    return "この端末のコピーは整理済みです。原本は外部保管先を確認してください。";
   if (target.row.availability === "missing") return "端末原本が見つかりません";
   if (target.row.availability === "inconsistent") return "端末原本と記録が一致しません";
   return {
@@ -75,6 +77,7 @@ const backupFilter = {
   checked: "確認済み",
   unchecked: "未確認",
   attention: "要確認・不一致",
+  purged: "端末コピー整理済み",
 };
 export type BackupStatus = Exclude<keyof typeof backupFilter, "all">;
 

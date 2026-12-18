@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { LocalOriginalCleanup } from "./local-original-cleanup";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { buttonClass, secondaryButtonClass } from "@/components/ui";
 import { NamespaceTransportError } from "@/lib/auth/availability";
@@ -99,6 +100,7 @@ type Props = {
   device: boolean;
   rescue: boolean;
   canGenerate: boolean;
+  cleanup?: boolean;
 };
 type Transfer = HandoffResult | "written";
 type Handoff = { file: File; id?: string; backup: boolean };
@@ -171,6 +173,7 @@ function Workspace({
   device,
   rescue,
   canGenerate,
+  cleanup = false,
   owner,
   active,
   generation,
@@ -509,6 +512,7 @@ function Workspace({
     manifestChecks.device ? manifests.device?.files.map(({ id }) => id) : [],
   );
   const status = (target: CustodyTarget): BackupStatus => {
+    if (target.source === "device" && target.row.availability === "purged") return "purged";
     const proof = readbackState(target, results);
     if (
       !targetAvailable(target) ||
@@ -522,6 +526,7 @@ function Workspace({
       : "unchecked";
   };
   const statusText = (target: CustodyTarget) => {
+    if (status(target) === "purged") return "この端末のコピーは整理済みです";
     const proof = readbackState(target, results);
     const earlier = earlierMatches.get(targetKey(target));
     const earlierText = earlier ? ` ／ 「${earlier}」での照合履歴あり` : "";
@@ -1039,6 +1044,14 @@ function Workspace({
           )}
         {purpose === "capacity" && inventory && (
           <>
+            <LocalOriginalCleanup
+              owner={owner}
+              account={account}
+              enabled={cleanup}
+              active={!locked}
+              refresh={refresh}
+              rows={list.flatMap((target) => (target.source === "device" ? [target.row] : []))}
+            />
             <dl className="grid grid-cols-[1fr_auto] gap-2 rounded-lg border border-current/15 p-3">
               {(["server", "device"] as const)
                 .filter((source) => (source === "server" ? server : device))
