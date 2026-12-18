@@ -1,11 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { beforeEach, expect, test, vi } from "vitest";
 vi.mock("server-only", () => ({}));
-const mocks = vi.hoisted(() => ({ ui: vi.fn(), verify: vi.fn(), lease: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  ui: vi.fn(),
+  verify: vi.fn(),
+  lease: vi.fn(),
+  mediaUi: vi.fn(),
+  mediaStep: vi.fn(),
+  isAbsent: vi.fn(),
+  inspectExact: vi.fn(),
+  removeDisposal: vi.fn(),
+}));
 vi.mock("./server", () => ({
   createTestDeleteDb: () => ({
     bundleUi: mocks.ui,
-    mediaDisposalUi: async () => ({ state: "not_found" }),
+    mediaDisposalUi: mocks.mediaUi,
+    mediaDisposalStep: mocks.mediaStep,
     photoLease: mocks.lease,
     bundleSteps: () => ({}),
   }),
@@ -17,6 +27,14 @@ vi.mock("../media/native-v2/identity", () => ({
 }));
 vi.mock("./photo-storage", () => ({ createPhotoStorage: () => ({}) }));
 vi.mock("./photo-server", () => ({ reconcilePhoto: vi.fn() }));
+vi.mock("../media/original-custody/retirement-storage", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../media/original-custody/retirement-storage")>()),
+  createRetirementStorage: () => ({
+    isAbsent: mocks.isAbsent,
+    inspectExact: mocks.inspectExact,
+    removeDisposal: mocks.removeDisposal,
+  }),
+}));
 import { createOwnerObservationDeleteServer } from "./observation-server";
 import { cleanupStatusVersionHeader } from "./contract";
 import { TestDeleteRejected } from "./server";
@@ -39,19 +57,21 @@ const done = { status: "done", checkedAt: "2026-11-19T00:00:00Z" };
 const request = new Request("http://localhost/api/test-delete", {
   headers: { [cleanupStatusVersionHeader]: "1" },
 });
-const run = () =>
+const run = (overrides: Record<string, string> = {}) =>
   createOwnerObservationDeleteServer({
     TEST_DELETE_UI_ENABLED: "true",
     TEST_DELETE_NO_MEDIA_ENABLED: "true",
     TEST_DELETE_OBSERVATION_ENABLED: "true",
     TEST_DELETE_OWNER_OBSERVATION_ADMISSION_ENABLED: "true",
     TEST_DELETE_DATABASE_URL: `postgresql://test:${randomUUID()}@localhost/test`,
+    ...overrides,
   });
 let registered = false;
 beforeEach(() => {
   vi.resetAllMocks();
   registered = false;
   mocks.verify.mockResolvedValue(identity);
+  mocks.mediaUi.mockResolvedValue({ state: "not_found" });
   mocks.lease.mockResolvedValue(done);
   mocks.ui.mockImplementation(async (_identity, action) => {
     if (action === "inspect")
@@ -65,6 +85,83 @@ beforeEach(() => {
     }
     throw Error("unexpected");
   });
+});
+
+test("settled A replay only reads the same job and Storage absence, with a compatible response", async () => {
+  const mediaId = randomUUID();
+  const mediaTarget = { ...target, mediaId };
+  const jobId = randomUUID();
+  const job = {
+    state: "done",
+    kind: "owner_preview_only",
+    jobId,
+    requestId: target.requestId,
+    started: true,
+    stopped: false,
+    lastConfirmedAt: done.checkedAt,
+    priorKeys: [],
+    children: [
+      {
+        jobId: randomUUID(),
+        mediaId,
+        retired: null,
+        keys: [
+          {
+            bucket: "v2-previews",
+            path: "fixture/photo.webp",
+            size: 12,
+            mime: "image/webp",
+            sha256: "a".repeat(64),
+          },
+        ],
+      },
+    ],
+  };
+  const server = run({
+    TEST_DELETE_DISPOSAL_AUTHORITY: JSON.stringify({
+      version: 1,
+      generation: "2",
+      types: ["owner_preview_only"],
+    }),
+  });
+  const newRequest = new Request(request, { headers: { [cleanupStatusVersionHeader]: "2" } });
+  mocks.mediaUi.mockResolvedValueOnce({ state: "not_found" }).mockResolvedValueOnce({
+    manifest: { ...manifest, media_id: mediaId },
+    summary,
+  });
+  const preview = await server(newRequest, { action: "preview", ...mediaTarget });
+  if (preview.status !== "preview") throw new Error("fixture preview was not issued");
+  mocks.mediaUi.mockClear().mockResolvedValue(job);
+  mocks.mediaStep.mockResolvedValue(job);
+  mocks.isAbsent.mockResolvedValue(true);
+  const confirm = {
+    action: "confirm",
+    ...mediaTarget,
+    token: preview.token,
+    confirmed: true,
+    confirmationVersion: 3,
+  } as const;
+  const expected = { status: "done", requestId: target.requestId, lastConfirmedAt: done.checkedAt };
+  expect(await server(newRequest, { action: "inspect", ...mediaTarget })).toMatchObject({
+    ...expected,
+    previewOnly: true,
+  });
+  expect(await server(newRequest, confirm)).toMatchObject({ ...expected, previewOnly: true });
+  expect(await server(request, confirm)).not.toHaveProperty("previewOnly");
+  expect(mocks.mediaUi.mock.calls.map((call) => call[1])).toEqual([
+    "inspect",
+    "inspect",
+    "inspect",
+  ]);
+  expect(mocks.mediaStep.mock.calls.map((call) => [call[1], call[2]])).toEqual([
+    [jobId, "read"],
+    [jobId, "read"],
+    [jobId, "read"],
+  ]);
+  expect(mocks.isAbsent).toHaveBeenCalledTimes(3);
+  expect(mocks.lease).not.toHaveBeenCalled();
+  expect(mocks.inspectExact).not.toHaveBeenCalled();
+  expect(mocks.removeDisposal).not.toHaveBeenCalled();
 });
 test("positive unregistered response requires current owner and complete bundle validation", async () => {
   expect(await run()(request, { action: "inspect", ...target })).toEqual({

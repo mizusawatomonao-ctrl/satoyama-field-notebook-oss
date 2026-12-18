@@ -7,7 +7,7 @@ import { createServer } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import { createRequire } from "node:module";
 import { Pool, Client } from "pg";
-import { expect, test as base, devices, type Page } from "@playwright/test";
+import { expect, test as base, devices, type Locator, type Page } from "@playwright/test";
 import { nativeVideo, nativeVideoPoster } from "../fixtures/native-video";
 import { DATABASE_URL } from "../rls/config";
 import { claims, mediaFixture } from "../fixtures/m3-media";
@@ -406,6 +406,87 @@ async function seedPhotos(thumbnails = true, withVideo = false, separate = false
 
 test.describe("observation cleanup candidates", () => {
   test.use({ bundleEnabled: true, observationAdmission: true });
+
+  test("mixed A and non-A confirmation and results describe each observation's disposition", async ({
+    page,
+  }) => {
+    const { user, ids } = await seed();
+    const observedAt = "2026-12-18T00:00:00Z";
+    const records = [
+      { observationId: ids[0], name: "プレビュー整理の観察", observedAt },
+      { observationId: ids[1], name: "本文を削除する観察", observedAt },
+    ];
+    await page.route("**/api/test-delete", async (route) => {
+      const input = route.request().postDataJSON();
+      if (input.action === "observation_list") {
+        return route.fulfill({
+          json: {
+            status: "listed",
+            items: records.map((record) => ({ ...record, eligible: true })),
+            jobs: [],
+            nextCursor: null,
+            nextJobsCursor: null,
+          },
+        });
+      }
+      const record = records.find((item) => item.observationId === input.observationId);
+      expect(record).toBeDefined();
+      const a = record === records[0];
+      if (input.action === "observation_preview") {
+        return route.fulfill({
+          json: {
+            status: "preview",
+            token: "synthetic-confirmation",
+            confirmationVersion: 3,
+            summary: {
+              ...record,
+              disposal: {
+                originals: a ? 0 : 1,
+                displays: 1,
+                retired: 0,
+                wholeObservation: true,
+                migrationEvidence: false,
+                ...(a && { previewOnly: true }),
+              },
+            },
+          },
+        });
+      }
+      expect(input.action).toBe("observation_confirm");
+      return route.fulfill({
+        json: {
+          status: "done",
+          requestId: input.requestId,
+          checkedAt: observedAt,
+          ...(a && { previewOnly: true }),
+        },
+      });
+    });
+    await login(page, user.email);
+    await page.goto("/my/test-records");
+    await page.getByRole("button", { name: "表示中の削除候補をすべて選択" }).click();
+    await page.getByRole("button", { name: "選択した2件の削除内容を確認" }).click();
+    const confirmation = page.getByLabel("削除内容の確認");
+    const previewOnly = confirmation.getByRole("listitem").filter({ hasText: records[0].name });
+    await expect(previewOnly).toContainText("写真プレビュー・動画ポスター 1件を整理します");
+    await expect(previewOnly).toContainText(
+      "観察を通常の一覧から外します。本文・来歴・受領記録は残ります。",
+    );
+    await expect(previewOnly).not.toContainText("削除します");
+    await expect(
+      confirmation.getByRole("listitem").filter({ hasText: records[1].name }),
+    ).toContainText("この観察の本文と本人の修正履歴を削除します。");
+    await expect(confirmation).not.toContainText("選択した2件のサーバー上の観察本文");
+    await confirmation.getByRole("checkbox").check();
+    await confirmation.getByRole("button", { name: "確認した内容で整理する" }).click();
+    const results = page.getByRole("list", { name: "観察ごとの整理結果" });
+    await expect(results.getByRole("listitem").filter({ hasText: records[0].name })).toContainText(
+      "観察を通常の一覧から外しました。本文・来歴・受領記録は残っています。",
+    );
+    await expect(results.getByRole("listitem").filter({ hasText: records[1].name })).toContainText(
+      "観察本文と対象の添付・修正履歴を削除しました。",
+    );
+  });
   test("shows a newly admitted bundle before completion and rechecks its same request", async ({
     page,
   }) => {
@@ -723,6 +804,7 @@ test.describe("whole observation owner flow", () => {
       )
     ).rows[0];
     let loseResponse = false;
+    let loseStatusRead = false;
     let unavailable = false;
     let release!: () => void;
     const held = new Promise<void>((resolve) => {
@@ -730,10 +812,16 @@ test.describe("whole observation owner flow", () => {
     });
     await page.route("**/api/test-delete", async (route) => {
       const request = route.request().postDataJSON();
+      if (
+        unavailable &&
+        (request.action === "observation_inspect" ||
+          (request.action === "observation_list" && request.stream === "jobs"))
+      )
+        return route.abort("failed");
       if (request.action !== "observation_inspect") return route.continue();
-      if (unavailable) return route.abort("failed");
       if (request.statusOnly) {
         expect(request.requestId).toBe(requestId);
+        if (loseStatusRead) return route.abort("failed");
         return route.continue();
       }
       if (loseResponse) return route.abort("failed");
@@ -761,6 +849,17 @@ test.describe("whole observation owner flow", () => {
       requestId,
       lastConfirmedAt: expect.any(String),
     });
+    await expect(page.getByText(/前回の照合で完了を確認済み/)).toBeVisible();
+    await expect(other).toBeEnabled();
+    loseStatusRead = true;
+    const jobsRead = page.waitForResponse((response) => {
+      if (!response.url().endsWith("/api/test-delete")) return false;
+      const request = response.request().postDataJSON();
+      return request?.action === "observation_list" && request.stream === "jobs";
+    });
+    await page.getByRole("button", { name: "一覧・依頼済みの状態を照合する" }).click();
+    expect((await jobsRead).ok()).toBe(true);
+    await expect(page.getByText("削除を依頼した観察：確認が必要", { exact: true })).toBeVisible();
     await expect(page.getByText(/前回の照合で完了を確認済み/)).toBeVisible();
     await expect(other).toBeEnabled();
     unavailable = true;
@@ -2705,6 +2804,23 @@ test("real UI → Auth/binding → sealed preview → sequential DB jobs, with r
     }, installation),
   ).toEqual(["original-bytes", "original-bytes"]);
 });
+async function settleCleanupCandidates(targets: { tab: Page; target: Locator }[]) {
+  // Opening another tab can trigger Auth revalidation in the first tab. Settle
+  // both lists before making exactly one fresh read for a held or refused list.
+  await Promise.all(
+    targets.map(({ tab, target }) => {
+      const held = tab.getByText("保留中の観察", { exact: true });
+      const unavailable = tab.getByRole("status").filter({ hasText: /^現在一覧を確認できません/ });
+      return expect(target.or(held).or(unavailable).first()).toBeVisible();
+    }),
+  );
+  for (const { tab, target } of targets) {
+    if (!(await target.count()) || !(await target.isEnabled()))
+      await tab.getByRole("button", { name: "一覧・依頼済みの状態を照合する" }).click();
+    await expect(target).toBeEnabled();
+  }
+}
+
 test("different-target tabs retain both request IDs after simultaneous network loss", async ({
   page,
   context,
@@ -2720,21 +2836,7 @@ test("different-target tabs retain both request IDs after simultaneous network l
     { tab: page, target: firstTarget },
     { tab: other, target: other.getByRole("checkbox", { name: /削除試験の観察2/ }) },
   ];
-  // Opening the second tab can revalidate Auth in the first. Wait for both
-  // lists before previewing; overlapping NOWAIT checks can make a list
-  // unavailable or its targets ineligible until the next read.
-  await Promise.all(
-    targets.map(({ tab, target }) => {
-      const held = tab.getByText("保留中の観察", { exact: true });
-      const unavailable = tab.getByRole("status").filter({ hasText: /^現在一覧を確認できません/ });
-      return expect(target.or(held).or(unavailable).first()).toBeVisible();
-    }),
-  );
-  for (const { tab, target } of targets) {
-    if (!(await target.count()) || !(await target.isEnabled()))
-      await tab.getByRole("button", { name: "一覧・依頼済みの状態を照合する" }).click();
-    await expect(target).toBeEnabled();
-  }
+  await settleCleanupCandidates(targets);
   for (const { tab, target } of targets) {
     await target.check();
     await tab.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
@@ -3047,9 +3149,13 @@ test("parallel tabs keep one receipt and submit one single-target job", async ({
   await expect(page.getByRole("checkbox", { name: /削除試験の観察1/ })).toBeEnabled();
   const other = await context.newPage();
   await other.goto("/my/test-records");
-  await expect(other.getByRole("checkbox", { name: /削除試験の観察1/ })).toBeEnabled();
-  for (const tab of [page, other]) {
-    await tab.getByRole("checkbox", { name: /削除試験の観察1/ }).check();
+  const targets = [page, other].map((tab) => ({
+    tab,
+    target: tab.getByRole("checkbox", { name: /削除試験の観察1/ }),
+  }));
+  await settleCleanupCandidates(targets);
+  for (const { tab, target } of targets) {
+    await target.check();
     await tab.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
     await expect(tab.getByLabel("削除内容の確認")).toBeVisible();
   }

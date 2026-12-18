@@ -21,8 +21,8 @@ it("fixes preview-only scope, keeps receipt evidence and archives only after all
       [f.survey, actor],
     );
     await db.query(
-      `insert into public.observations(id,observer_id,owner_id,creator_participant_id,survey_id,client_sync_id)
-       values ($1,$2,$2,$3,$4,$5)`,
+      `insert into public.observations(id,observer_id,owner_id,creator_participant_id,survey_id,client_sync_id,notes)
+       values ($1,$2,$2,$3,$4,$5,'body retained by A')`,
       [observation, f.actor.subject, actor, f.survey, randomUUID()],
     );
     await db.query(
@@ -51,7 +51,7 @@ it("fixes preview-only scope, keeps receipt evidence and archives only after all
           intent,
         ])
       ).rows[0].result;
-    const attached = [];
+    const attached: { receipt: { mediaId: string; operationId: string }; path: string }[] = [];
     for (const sourceMime of ["image/png", "video/mp4"]) {
       const legacy = sourceMime === "image/png";
       if (!legacy) await db.query("update private.owner_preview_generation set generation=2");
@@ -91,30 +91,82 @@ it("fixes preview-only scope, keeps receipt evidence and archives only after all
     }
     await db.query(`create role ${caller} login noinherit; grant test_delete_server to ${caller}`);
     const types = ["owner_preview_only"];
-    const {
-      rows: [authority],
-    } = await db.query(
-      "select private.disposal_configure(generation,$1,$2)::text generation from private.disposal_authority",
-      [types, caller],
-    );
-    const config = { version: 1, generation: authority.generation as string, types };
-    const admission = { allowOwner: true, disposalConfig: config };
-    const run = async (sql: string, params: unknown[]) => {
+    const configure = async (types: string[]) => {
+      const {
+        rows: [authority],
+      } = await db.query(
+        "select private.disposal_configure(generation,$1,$2)::text generation from private.disposal_authority",
+        [types, caller],
+      );
+      return {
+        allowOwner: true,
+        disposalConfig: { version: 1, generation: authority.generation, types },
+      };
+    };
+    const run = async (sql: string, params: unknown[], credential = identity) => {
       await db.query(
         `set local session authorization ${caller}; set local role test_delete_server`,
       );
-      const result = (await db.query(sql, [...identity, ...params])).rows[0].result;
+      const result = (await db.query(sql, [...credential, ...params])).rows[0].result;
       await db.query("reset session authorization; reset role");
       return result;
     };
-    const ui = (action: string, media: string | null, request: string, input: unknown) =>
-      run("select private.media_disposal_ui($1,$2,$3,$4,$5,$6,$7,$8,$9) result", [
-        action,
-        observation,
-        media,
-        request,
-        input,
-      ]);
+    const ui = (
+      action: string,
+      media: string | null,
+      request: string,
+      input: unknown,
+      credential = identity,
+    ) =>
+      run(
+        "select private.media_disposal_ui($1,$2,$3,$4,$5,$6,$7,$8,$9) result",
+        [action, observation, media, request, input],
+        credential,
+      );
+    const list = (params: object, credential = identity) =>
+      run(
+        "select private.test_delete_bundle_ui($1,$2,$3,$4,'list',null,null,$5) result",
+        [{ displayVersion: 1, protocolVersion: 2, ...params }],
+        credential,
+      );
+    const denied = async (request: () => Promise<unknown>) => {
+      await db.query("savepoint denied");
+      try {
+        await expect(request()).rejects.toMatchObject({ code: "42501" });
+      } finally {
+        await db.query("rollback to savepoint denied; release savepoint denied");
+      }
+    };
+    await run("select private.test_delete_candidate($1,$2,$3,$4,$5,true) result", [observation]);
+    const unrelatedMarker = randomUUID();
+    await db.query(
+      "insert into private.test_delete_candidates(auth_subject,participant_id,observation_id) values($1,$2,$3)",
+      [f.actor.subject, actor, unrelatedMarker],
+    );
+    expect((await list({})).items).toMatchObject([{ observationId: observation, eligible: false }]);
+    const otherTypes = await configure(["migrated_media"]);
+    expect((await list(otherTypes)).items).toMatchObject([
+      { observationId: observation, eligible: false },
+    ]);
+    await denied(() => ui("preview", null, randomUUID(), otherTypes));
+    const aOnly = await configure(types);
+    expect((await list(aOnly)).items).toMatchObject([
+      { observationId: observation, eligible: false, holdReason: "preview_only" },
+    ]);
+    const admission = await configure([
+      "migrated_empty_observation",
+      "migrated_media",
+      "mixed_observation",
+      "owner_preview_only",
+      "retired_preview",
+      "upper_location",
+      "upper_program",
+      "upper_site",
+      "upper_survey",
+    ]);
+    expect((await list(admission)).items).toMatchObject([
+      { observationId: observation, eligible: false, holdReason: "preview_only" },
+    ]);
     await db.query("savepoint missing_drain");
     await expect(
       ui("preview", attached[0].receipt.mediaId, randomUUID(), admission),
@@ -127,6 +179,41 @@ it("fixes preview-only scope, keeps receipt evidence and archives only after all
        clock_timestamp(),clock_timestamp()+interval '1 minute','synthetic verified legacy receipt')`,
       [attached[0].path, attached[0].receipt.operationId],
     );
+    expect((await list(admission)).items).toMatchObject([
+      { observationId: observation, eligible: true, mediaCounts: { photos: 1, videos: 1 } },
+    ]);
+    expect((await ui("preview", null, randomUUID(), admission)).summary.disposal).toMatchObject({
+      previewOnly: true,
+      wholeObservation: true,
+      displays: 2,
+    });
+    expect(
+      (
+        await db.query("select 1 from private.test_delete_scopes where review_observation_id=$1", [
+          observation,
+        ])
+      ).rowCount,
+    ).toBe(0);
+    expect(
+      (
+        await db.query("select 1 from private.test_delete_jobs where observation_id=$1", [
+          observation,
+        ])
+      ).rowCount,
+    ).toBe(0);
+    await db.query("savepoint mixed_closure");
+    await db.query("set local session_replication_role='replica'");
+    await db.query("update private.media_upload_reservations set observation_id=$1 where id=$2", [
+      observation,
+      f.reservation.id,
+    ]);
+    await db.query("set local session_replication_role='origin'");
+    expect((await list(admission)).items).toMatchObject([
+      { observationId: observation, eligible: false },
+    ]);
+    await denied(() => ui("preview", null, randomUUID(), admission));
+    await db.query("rollback to savepoint mixed_closure; release savepoint mixed_closure");
+    const completed = [];
     for (const media of [attached[0].receipt.mediaId, null]) {
       const request = randomUUID();
       const { manifest, summary } = await ui("preview", media, request, admission);
@@ -135,13 +222,14 @@ it("fixes preview-only scope, keeps receipt evidence and archives only after all
         wholeObservation: media === null,
         displays: 1,
       });
-      const job = await ui("confirm", media, request, {
+      const confirmation = {
         ...admission,
         manifest,
         confirmed: true,
         confirmationVersion: 3,
         expiresMs: Date.now() + 20_000,
-      });
+      };
+      const job = await ui("confirm", media, request, confirmation);
       expect(job.children).toHaveLength(1);
       const [child] = job.children;
       const [key] = child.keys;
@@ -167,6 +255,7 @@ it("fixes preview-only scope, keeps receipt evidence and archives only after all
       ).toEqual({ state: "absent" });
       expect(await step("finalize", null, null)).toMatchObject({ state: "done" });
       expect(await ui("inspect", media, request, null)).toMatchObject({ state: "done" });
+      completed.push({ media, request, jobId: job.jobId, confirmation });
       if (media) {
         expect(await upload("list", {})).toEqual([
           { mediaId: attached[1].receipt.mediaId, profile: "poster-webp-v1" },
@@ -174,12 +263,83 @@ it("fixes preview-only scope, keeps receipt evidence and archives only after all
         expect((await upload("read", { mediaId: attached[1].receipt.mediaId })).receipt).toEqual(
           attached[1].receipt,
         );
+        expect((await list(admission)).items).toMatchObject([
+          { observationId: observation, eligible: true, mediaCounts: { photos: 0, videos: 1 } },
+        ]);
+        await db.query("savepoint unrelated_archive");
+        await db.query("set local session_replication_role='replica'");
+        await db.query("update public.observations set archived_at=clock_timestamp() where id=$1", [
+          observation,
+        ]);
+        await db.query("set local session_replication_role='origin'");
+        await denied(() => ui("inspect", media, request, null));
+        await db.query(
+          "rollback to savepoint unrelated_archive; release savepoint unrelated_archive",
+        );
       }
     }
+    const firstPage = await list(admission);
+    expect(firstPage.items).toEqual([]);
+    expect(firstPage.jobs).toEqual(
+      expect.arrayContaining(
+        completed.map(({ request }) =>
+          expect.objectContaining({ observationId: observation, requestId: request }),
+        ),
+      ),
+    );
+    const after = { at: new Date(Date.now() + 1000).toISOString(), id: randomUUID() };
+    expect((await list({ ...admission, stream: "observations", cursor: after })).items).toEqual([]);
     expect(
-      (await db.query("select archived_at from public.observations where id=$1", [observation]))
-        .rows[0].archived_at,
-    ).toBeTruthy();
+      (
+        await db.query(
+          "select observation_id from private.test_delete_candidates where auth_subject=$1",
+          [f.actor.subject],
+        )
+      ).rows,
+    ).toEqual([{ observation_id: unrelatedMarker }]);
+    const activity = async () =>
+      (
+        await db.query(
+          `select
+      (select count(*)::int from private.test_delete_jobs where observation_id=$1) as jobs,
+      (select count(*)::int from private.media_disposal_claims) as claims,
+      (select count(*)::int from storage.objects where bucket_id='v2-previews' and name=any($2)) as objects`,
+          [observation, attached.map(({ path }) => path)],
+        )
+      ).rows[0];
+    const beforeReplay = await activity();
+    expect(beforeReplay.objects).toBe(0);
+    for (const { media, request, jobId, confirmation } of completed) {
+      expect(await ui("inspect", media, request, null)).toMatchObject({
+        state: "done",
+        jobId,
+        requestId: request,
+      });
+      expect(await ui("confirm", media, request, confirmation)).toMatchObject({
+        state: "done",
+        jobId,
+      });
+    }
+    expect(await activity()).toEqual(beforeReplay);
+    const old = completed[0];
+    await denied(() => ui("inspect", null, old.request, null));
+    const expired = [...identity.slice(0, 3), randomUUID()];
+    await denied(() => ui("inspect", old.media, old.request, null, expired));
+    await denied(() => list(admission, expired));
+    await db.query("savepoint reappeared_storage");
+    await db.query("set local session_replication_role='replica'");
+    await db.query("insert into storage.objects(bucket_id,name) values ('v2-previews',$1)", [
+      attached[0].path,
+    ]);
+    await db.query("set local session_replication_role='origin'");
+    await denied(() => ui("inspect", old.media, old.request, null));
+    await db.query(
+      "rollback to savepoint reappeared_storage; release savepoint reappeared_storage",
+    );
+    const retained = (
+      await db.query("select archived_at,notes from public.observations where id=$1", [observation])
+    ).rows[0];
+    expect(retained).toMatchObject({ archived_at: expect.any(Date), notes: "body retained by A" });
     expect(
       (
         await db.query(

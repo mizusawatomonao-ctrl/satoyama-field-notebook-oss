@@ -39,6 +39,9 @@ const holdReasons = {
 };
 const identityUnavailable =
   "本人の確認が必要です。現在の本人認可を確認できません。ログインと通信状態を確認してください。";
+const previewOnlyRemoval = "観察を通常の一覧から外します。本文・来歴・受領記録は残ります。";
+const previewOnlyFinished =
+  "対象の写真プレビュー・動画ポスターを整理し、観察を通常の一覧から外しました。本文・来歴・受領記録は残っています。";
 function observedAt(value: string | null) {
   return value
     ? new Intl.DateTimeFormat("ja-JP", {
@@ -84,6 +87,13 @@ function CleanupJobStatus({ job, history = false }: { job: DeleteJob; history?: 
           ? `（最終確認：${observedAt(job.checkedAt)}）`
           : ""}
       </p>
+      {job.status === "done" && job.previewOnly ? (
+        <p>
+          {job.mediaId
+            ? "対象の表示用画像を整理しました。観察本文・ほかの添付・来歴・受領記録は残っています。"
+            : previewOnlyFinished}
+        </p>
+      ) : null}
       {job.status === "done" && job.checkedAt ? (
         history ? null : (
           <p>最終確認 {observedAt(job.checkedAt)}</p>
@@ -133,6 +143,9 @@ function CleanupBody({
     })[]
   >([]);
   const [confirmed, setConfirmed] = useState(false);
+  const [batchResults, setBatchResults] = useState<{ id: string; name: string; message: string }[]>(
+    [],
+  );
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("一覧を確認しています。");
   const confirmation = useRef<HTMLDivElement>(null);
@@ -156,6 +169,7 @@ function CleanupBody({
     setSelected([]);
     setPreviews([]);
     setConfirmed(false);
+    setBatchResults([]);
     setNextCursor(null);
     setNextJobsCursor(null);
   }, []);
@@ -165,19 +179,23 @@ function CleanupBody({
       for (const job of changes) {
         const prior = byRequest.get(job.requestId);
         if (prior && (prior.observationId !== job.observationId || fromList)) continue;
-        const lastConfirmedAt = job.lastConfirmedAt ?? prior?.lastConfirmedAt;
-        byRequest.set(job.requestId, { ...job, ...(lastConfirmedAt && { lastConfirmedAt }) });
+        byRequest.set(job.requestId, job);
       }
       return [...byRequest.values()];
     });
   }, []);
   const inspect = useCallback(
-    async (signal: AbortSignal, listed: DeleteJob[], includeLocal: boolean) => {
+    async (
+      signal: AbortSignal,
+      listed: DeleteJob[],
+      includeLocal: boolean,
+      cursor?: DeleteCursor,
+    ) => {
       const checked = (job: DeleteJob) => {
         if (current(signal)) updateJobs([job]);
       };
       if (withAttachments)
-        await inspectObservationReceipts(namespace, signal, listed, includeLocal, checked);
+        await inspectObservationReceipts(namespace, signal, listed, includeLocal, checked, cursor);
       else
         for (const job of await inspectReceipts(namespace, signal, listed, includeLocal))
           checked(job);
@@ -200,6 +218,7 @@ function CleanupBody({
       setSelected([]);
       setPreviews([]);
       setConfirmed(false);
+      setBatchResults([]);
       setMessage(
         result.items.length || result.jobs.length ? "" : "表示できる本人の記録はありません。",
       );
@@ -238,7 +257,7 @@ function CleanupBody({
     } else {
       updateJobs(result.jobs, true);
       setNextJobsCursor(result.nextJobsCursor);
-      await inspect(signal, result.jobs, false);
+      await inspect(signal, result.jobs, false, cursor);
       if (!current(signal)) return;
     }
     setMessage("さらに読み込みました。削除許可は確認時に再評価します。");
@@ -263,6 +282,7 @@ function CleanupBody({
     }
   }
   async function preview(signal: AbortSignal) {
+    setBatchResults([]);
     const values = [];
     let held = 0;
     for (const { observationId } of selectedCandidates) {
@@ -298,6 +318,8 @@ function CleanupBody({
   async function confirm(signal: AbortSignal) {
     if (withAttachments && !confirmed) return;
     const batch = [...previews];
+    const hasPreviewOnly = batch.some((target) => target.disposal?.previewOnly);
+    const results = [];
     let done = 0;
     let review = false;
     for (const target of batch) {
@@ -315,6 +337,18 @@ function CleanupBody({
           ? result.status
           : "needs_check";
       if (result.status === "done") done++;
+      if (hasPreviewOnly) {
+        results.push({
+          id: target.observationId,
+          name: target.name,
+          message:
+            status !== "done"
+              ? labels[status]
+              : target.disposal?.previewOnly
+                ? previewOnlyFinished
+                : "観察本文と対象の添付・修正履歴を削除しました。",
+        });
+      }
       if (result.status === "review_again") review = true;
       const requestId = "requestId" in result ? result.requestId : undefined;
       if (
@@ -327,6 +361,7 @@ function CleanupBody({
             observationId: target.observationId,
             requestId: requestId ?? target.requestId,
             status,
+            ...(status === "done" && target.disposal?.previewOnly && { previewOnly: true }),
             ...("checkedAt" in result && result.checkedAt ? { checkedAt: result.checkedAt } : {}),
             ...("lastConfirmedAt" in result && result.lastConfirmedAt
               ? { lastConfirmedAt: result.lastConfirmedAt }
@@ -334,19 +369,22 @@ function CleanupBody({
           },
         ]);
       setItems((previous) =>
-        previous.map((item) =>
-          item.observationId === target.observationId
-            ? { ...item, eligible: result.status === "review_again" }
-            : item,
-        ),
+        previous.flatMap((item) => {
+          if (item.observationId !== target.observationId) return [item];
+          if (status === "done") return [];
+          return [{ ...item, eligible: result.status === "review_again" }];
+        }),
       );
     }
     setPreviews([]);
     setConfirmed(false);
     setSelected([]);
+    setBatchResults(results);
     setMessage(
       done === batch.length
-        ? "削除が完了しました。端末の原本と書き出しは残っています。"
+        ? hasPreviewOnly
+          ? "整理が完了しました。端末の原本と書き出しは残っています。"
+          : "削除が完了しました。端末の原本と書き出しは残っています。"
         : done > 0
           ? "一部完了しました。残りは確認が必要です。完了済みの削除は取り消されません。"
           : review
@@ -360,12 +398,23 @@ function CleanupBody({
   const selectedCandidates = selectable.filter((item) => selected.includes(item.observationId));
   const pendingJobs = jobs.filter((job) => job.status !== "done");
   const history = jobs.filter((job) => job.status === "done");
+  const deletesObservation = previews.some((p) => !p.disposal?.previewOnly);
+  const archivesObservation = previews.some((p) => p.disposal?.previewOnly);
   return (
     <section className="space-y-4">
       <p>観察詳細で「整理候補にする」を選ぶと、この画面で削除内容を確認できます。</p>
       <p role="status" aria-live="polite">
         {message}
       </p>
+      {batchResults.length ? (
+        <ul aria-label="観察ごとの整理結果">
+          {batchResults.map((result) => (
+            <li key={result.id}>
+              {result.name} ／ {result.message}
+            </li>
+          ))}
+        </ul>
+      ) : null}
       {previews.length ? (
         <div
           ref={confirmation}
@@ -373,7 +422,9 @@ function CleanupBody({
           className="space-y-3 rounded border p-4"
           aria-label="削除内容の確認"
         >
-          <h2 className="font-semibold">サーバーの観察を削除</h2>
+          <h2 className="font-semibold">
+            {archivesObservation ? "サーバーの観察を整理" : "サーバーの観察を削除"}
+          </h2>
           <ul>
             {previews.map((p) => (
               <li key={p.observationId} className="my-3 space-y-1 break-words">
@@ -388,8 +439,7 @@ function CleanupBody({
                     {p.disposal?.previewOnly ? (
                       <p>
                         写真プレビュー・動画ポスター {p.disposal.displays}件を整理します。
-                        {p.disposal.wholeObservation ? " 観察を通常の一覧から外します。" : ""}
-                        原本と受領記録は残ります。
+                        {previewOnlyRemoval}
                       </p>
                     ) : p.disposal ? (
                       <p>
@@ -409,6 +459,9 @@ function CleanupBody({
                     ) : null}
                   </>
                 ) : null}
+                {deletesObservation && archivesObservation && !p.disposal?.previewOnly ? (
+                  <p>この観察の本文と本人の修正履歴を削除します。</p>
+                ) : null}
               </li>
             ))}
           </ul>
@@ -417,11 +470,15 @@ function CleanupBody({
               写真・動画：0件／0バイト。アップロード予約・配信の依存履歴がないことを確認済みです。
             </p>
           ) : null}
-          <p>
-            選択した{previews.length}
-            件のサーバー上の観察本文{withAttachments ? "・添付と専有派生画像" : ""}
-            と本人の修正履歴を削除します。元に戻せません。
-          </p>
+          {archivesObservation ? (
+            <p>整理した表示用画像や削除した記録は元に戻せません。</p>
+          ) : (
+            <p>
+              選択した{previews.length}
+              件のサーバー上の観察本文{withAttachments ? "・添付と専有派生画像" : ""}
+              と本人の修正履歴を削除します。元に戻せません。
+            </p>
+          )}
           <p>端末Vault、写真アプリ、外部に保管した原本は残ります。</p>
           {withAttachments ? (
             <label className="block">
@@ -441,7 +498,7 @@ function CleanupBody({
             disabled={busy || (withAttachments && !confirmed)}
             onClick={() => void work(confirm)}
           >
-            確認した内容で削除する
+            {archivesObservation ? "確認した内容で整理する" : "確認した内容で削除する"}
           </button>
           <button
             type="button"

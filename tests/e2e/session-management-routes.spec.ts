@@ -374,9 +374,23 @@ test("unrelated, membership-only, Site-only, expired/revoked and global-admin-on
     await expect(page.getByRole("link", { name: "公式セッションを管理", exact: true })).toHaveCount(
       0,
     );
-    const capture = captureDisclosure(page);
+    // Migration 79 grants the global administrator a separate, names-only
+    // Program editor. That role still has no Session management authority.
+    const adminOnly = actor === administrator;
+    const listCapture = adminOnly ? null : captureDisclosure(page);
     await page.goto("/management/sessions");
-    await expect(page.locator("main")).not.toContainText("G1 安全 Program");
+    if (adminOnly) {
+      await expect(page.getByRole("heading", { name: "Program名を編集" })).toBeVisible();
+      await expect(page.getByText("G1 安全 Program", { exact: true }).first()).toBeVisible();
+      const markup = await page.locator("main").innerHTML();
+      for (const id of [f.first, f.second, f.retained, f.foreign, f.retainedProgram, f.observation])
+        expect(markup).not.toContain(id);
+    } else {
+      await expect(page.locator("main")).not.toContainText("G1 安全 Program");
+    }
+    await expect(page.getByRole("link", { name: "管理情報を開く" })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "新しい公式セッションを開始" })).toHaveCount(0);
+    const capture = listCapture ?? captureDisclosure(page);
     let generic = "";
     for (const id of [f.first, f.foreign, randomUUID(), "bad-uuid"]) {
       await page.goto(`/management/sessions/${id}`);

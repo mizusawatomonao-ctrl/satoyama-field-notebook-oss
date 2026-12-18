@@ -244,6 +244,23 @@ export default async function setup() {
           "utf8",
         ),
       );
+    if (!(await db.query("select to_regclass('private.upper_cleanup_terminals') t")).rows[0].t)
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261217230311_t0_upper_management_disposal.sql",
+          "utf8",
+        ),
+      );
+    if (
+      !(
+        await db.query(
+          "select to_regprocedure('private.owner_preview_disposal_archived_history(private.test_delete_jobs)') t",
+        )
+      ).rows[0].t
+    )
+      await db.query(
+        await readFile("supabase/migrations/20261218091602_hold_01_03_disposal.sql", "utf8"),
+      );
   } finally {
     await db.end();
   }

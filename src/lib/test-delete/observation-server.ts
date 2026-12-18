@@ -96,7 +96,8 @@ export function createOwnerObservationDeleteServer(
   );
   return async (request: Request, input: ObservationDeleteInput): Promise<DeleteOutput> => {
     if (!observationDeleteEnabled(env)) return { status: "unavailable" };
-    const showHistory = request.headers.get(cleanupStatusVersionHeader) === "1";
+    const statusVersion = request.headers.get(cleanupStatusVersionHeader);
+    const showHistory = statusVersion === "1" || statusVersion === "2";
     if (input.action === "list") {
       const identity = await verify(request, AbortSignal.timeout(5000)).catch(() => {
         throw new TestDeleteListError("identity");
@@ -126,6 +127,7 @@ export function createOwnerObservationDeleteServer(
       identity,
       AbortSignal.any([request.signal, AbortSignal.timeout(40_000)]),
       () => verify(request, AbortSignal.timeout(5000)),
+      statusVersion === "2",
     );
     if (newDisposal) return newDisposal;
     const finish = async (

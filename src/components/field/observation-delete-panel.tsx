@@ -33,7 +33,7 @@ type State =
       identityUnknown?: boolean;
       lastConfirmedAt?: string;
     }
-  | { kind: "done"; checkedAt?: string };
+  | { kind: "done"; checkedAt?: string; previewOnly?: true };
 
 export function ObservationDeletePanel(props: Target) {
   const { namespace } = useActiveNamespace();
@@ -101,7 +101,7 @@ function DeletePanel({
 
   function showStatus(result: DeleteOutput, receipt: DeleteReceipt) {
     if (result.status === "done") {
-      setState({ kind: "done", checkedAt: result.checkedAt });
+      setState({ kind: "done", checkedAt: result.checkedAt, previewOnly: result.previewOnly });
       onDisposed?.();
     } else if (result.status === "unavailable") {
       setCandidate(null);
@@ -234,6 +234,12 @@ function DeletePanel({
   const attachments = summary?.attachments;
   const migrated = state.kind === "preview" && state.value.confirmationVersion === 2;
   const extendedConsent = state.kind === "preview" && (state.value.confirmationVersion ?? 1) >= 2;
+  const completion =
+    state.kind === "done" && state.previewOnly
+      ? mediaId
+        ? "対象の表示用画像を整理しました。観察本文・ほかの添付・来歴・受領記録は残っています。"
+        : "対象の写真プレビュー・動画ポスターを整理し、観察を通常の一覧から外しました。本文・来歴・受領記録は残っています。"
+      : "削除が完了しました。";
 
   async function stopDisposal() {
     const token = installationRuntime.capture(namespace);
@@ -299,7 +305,7 @@ function DeletePanel({
           {busy
             ? "削除の状態を確認しています。"
             : state.kind === "done"
-              ? `削除が完了しました。${state.checkedAt ? ` 最終確認 ${formatInstant(state.checkedAt, timeZone)}` : ""}`
+              ? `${completion}${state.checkedAt ? ` 最終確認 ${formatInstant(state.checkedAt, timeZone)}` : ""}`
               : state.kind !== "preview"
                 ? state.message
                 : "削除する内容を確認してください。"}
@@ -349,9 +355,11 @@ function DeletePanel({
             ) : null}
             <p>
               {mediaId
-                ? "観察本文とほかの添付は残ります。"
+                ? summary.disposal?.previewOnly
+                  ? "観察本文・ほかの添付・来歴・受領記録は残ります。"
+                  : "観察本文とほかの添付は残ります。"
                 : summary.disposal?.previewOnly
-                  ? "観察を通常の一覧から外します。受領記録と修正履歴は残ります。"
+                  ? "観察を通常の一覧から外します。本文・来歴・受領記録は残ります。"
                   : "観察本文と本人の修正履歴も削除します。"}
               削除は元に戻せません。
             </p>
