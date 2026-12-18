@@ -2,7 +2,11 @@
 
 import { installationRuntime, type ContextToken } from "@/lib/installation/runtime";
 import type { ActiveNamespace } from "@/lib/queue/db";
-import { getLocalOriginal, OriginalVaultError } from "@/lib/original-vault/vault";
+import {
+  getLocalOriginal,
+  getPurgedOriginal,
+  OriginalVaultError,
+} from "@/lib/original-vault/vault";
 import { originalDigest } from "@/lib/media/native-v2/operation";
 import { V2_VAULT_MAX_BYTES } from "@/lib/original-vault/v2-intake";
 import {
@@ -22,6 +26,7 @@ export interface BulkRecord {
   observedAt: string;
   bodyState: CapturedSync["body_state"];
   media: CapturedMediaSync[];
+  purgedOriginalIds?: string[];
 }
 export interface BulkTarget {
   record: BulkRecord;
@@ -55,6 +60,7 @@ export async function listBulkRecords(
       name: draft.form_values.current_vernacular_name || "名前未入力の観察",
       observedAt: draft.form_values.observed_at || "",
       bodyState: value.sync?.body_state ?? "pending",
+      ...(value.purgedOriginalIds.length && { purgedOriginalIds: value.purgedOriginalIds }),
       media: value.links
         .filter((l) => l.detached_at === null)
         .sort((a, b) => a.display_order - b.display_order)
@@ -123,7 +129,7 @@ export async function readBulkOriginal(
   if (target.media.original.size_bytes < 1 || target.media.original.size_bytes > V2_VAULT_MAX_BYTES)
     throw new OriginalVaultError("INTEGRITY");
   await currentTarget(owner, token, target);
-  const saved = await getLocalOriginal(owner, target.media.local_original_id);
+  const saved = await getLocalOriginal(owner, target.media.local_original_id, {});
   if (
     !saved ||
     saved.original.verification_state !== "verified" ||
@@ -188,6 +194,7 @@ const extensions: Record<string, string> = {
   "video/webm": "webm",
 };
 export interface ExportManifest {
+  omitted?: { local_original_id: string; reason: "external_custody" }[];
   version: 1;
   batch_id: string;
   created_at: string;
@@ -214,12 +221,27 @@ export async function exportBulkOriginals(
 ): Promise<ExportManifest> {
   const check = () => assertBulkCurrent(owner, token, signal.aborted);
   check();
+  const present = [];
+  const omitted = [];
+  for (const target of targets) {
+    check();
+    if (await getPurgedOriginal(owner, target.media.local_original_id)) {
+      await currentTarget(owner, token, target);
+      omitted.push({
+        local_original_id: target.media.local_original_id,
+        reason: "external_custody" as const,
+      });
+    } else {
+      present.push(target);
+    }
+  }
   const manifest: ExportManifest = {
     version: 1,
     batch_id: crypto.randomUUID(),
     created_at: new Date().toISOString(),
     external_preservation: "not_confirmed",
-    entries: targets.map(({ record, media }) => ({
+    ...(omitted.length && { omitted }),
+    entries: present.map(({ record, media }) => ({
       observation_local_id: record.observationLocalId,
       draft_id: record.draftId,
       link_operation_id: media.link_operation_id,
@@ -230,7 +252,7 @@ export async function exportBulkOriginals(
       state: "not_confirmed",
     })),
   };
-  if (new Set(manifest.entries.map((e) => e.filename)).size !== targets.length)
+  if (new Set(manifest.entries.map((e) => e.filename)).size !== present.length)
     throw new OriginalVaultError("INTEGRITY");
   const checkpoint = () =>
     write(
@@ -239,7 +261,7 @@ export async function exportBulkOriginals(
       check,
     );
   await checkpoint();
-  for (const [i, target] of targets.entries()) {
+  for (const [i, target] of present.entries()) {
     check();
     // Only this original's full hash buffer is allocated, then handed off as a Blob.
     const blob = await readBulkOriginal(owner, token, target);

@@ -151,11 +151,13 @@ export function LocalObservationDiagnosticsPanel() {
               {record.media.map((media, index) => (
                 <p key={`${media.localId}:${index}`}>
                   原本ID：{media.localId} ／ {media.state} ／ Blob：
-                  {media.blobPresent === null
-                    ? "journalでは判定不可"
-                    : media.blobPresent
-                      ? "キーあり・バイト未検証"
-                      : "キーなし・要確認"}{" "}
+                  {media.localCopyPurged
+                    ? "外部保全後に整理済み"
+                    : media.blobPresent === null
+                      ? "journalでは判定不可"
+                      : media.blobPresent
+                        ? "キーあり・バイト未検証"
+                        : "キーなし・要確認"}{" "}
                   ／ 送信履歴：{media.history ? "証拠あり・照合必要" : "この保存情報では検出なし"}
                 </p>
               ))}

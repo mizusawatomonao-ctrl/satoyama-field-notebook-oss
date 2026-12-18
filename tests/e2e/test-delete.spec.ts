@@ -1315,6 +1315,12 @@ test("synced photo and poster reuse verified bytes in detail and the list", asyn
     await openNormalMedia(page, x.f.user.email);
     const images = page.getByTestId("native-observation-media").locator("img");
     await expect(images).toHaveCount(2);
+    for (const image of await images.all()) {
+      await expect(image).toBeVisible();
+      await expect
+        .poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth))
+        .toBeGreaterThan(0);
+    }
     expect((await derivativeCacheRows(page)).map((row) => row.kind).sort()).toEqual([
       "poster",
       "thumbnail",

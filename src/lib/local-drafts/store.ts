@@ -1,5 +1,7 @@
 "use client";
 
+import { readCleanup } from "@/lib/original-vault/cleanup-terminal";
+
 import Dexie from "dexie";
 import { assertCustodyWritable } from "@/lib/custody/protection";
 import { z } from "zod";
@@ -100,6 +102,8 @@ export async function withDraftStore<T>(
         db.local_photo_state,
         db.local_originals,
         db.original_blobs,
+        db.original_cleanups,
+        db.captured_sync,
         db.custody_journals,
         db.custody_switch_seals,
       ],
@@ -142,11 +146,19 @@ export async function requireDraftOriginal(
   db: FieldQueueDb,
   owner: ActiveNamespace,
   localId: LocalOriginalId,
+  allowPurged = false,
 ): Promise<LocalOriginal> {
   const id = namespacedRecordId(owner, localId);
   const row = await db.local_originals.get(id);
   const binary = await db.original_blobs.get(id);
   if (!row && !binary) throw new OriginalVaultError("INVALID_INPUT");
+  if (
+    allowPurged &&
+    row &&
+    ownsOriginal(row, owner) &&
+    (await readCleanup(db, owner, row, binary))?.phase === "purged"
+  )
+    return row;
   if (
     !row ||
     !binary ||
@@ -392,7 +404,7 @@ export async function listDraftOriginals(
     const row = await draft(db, owner, draftId);
     if (!row) return [];
     const rows = await links(db, owner, draftId);
-    for (const link of rows) await requireOriginal(db, owner, link.local_original_id);
+    for (const link of rows) await requireOriginal(db, owner, link.local_original_id, true);
     return rows
       .filter((link) => includeDetached || link.detached_at === null)
       .sort((a, b) => a.display_order - b.display_order || a.selected_at - b.selected_at);
@@ -412,7 +424,7 @@ export async function listUnlinkedOriginals(namespace: ActiveNamespace): Promise
       .toArray();
     const result: LocalOriginal[] = [];
     for (const original of originals) {
-      await requireOriginal(db, owner, original.local_id);
+      await requireOriginal(db, owner, original.local_id, true);
       const active = await db.draft_original_links
         .where("active_original_key")
         .equals(original.id)

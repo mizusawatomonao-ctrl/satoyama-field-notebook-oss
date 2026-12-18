@@ -3,6 +3,7 @@
 import { z } from "zod";
 import Dexie from "dexie";
 import type { LocalOriginal, OriginalBlob } from "@/lib/original-vault/types";
+import { readCleanup } from "@/lib/original-vault/cleanup-terminal";
 import {
   bindingKey,
   installationRuntime,
@@ -141,6 +142,8 @@ async function snapshot(db: FieldQueueDb, owner: ActiveNamespace, draftId: strin
   for (const key of new Set(links.map((l) => l.original_key))) {
     const original = await db.local_originals.get(key);
     const binary = await db.original_blobs.get(key);
+    // Whole-observation discard cannot consume a receipt reserved or retained by L3.
+    if (original && (await readCleanup(db, owner, original, binary))) return refuse();
     if (
       !original ||
       !binary ||

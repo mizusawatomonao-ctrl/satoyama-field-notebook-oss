@@ -286,7 +286,15 @@ export function getAllCapturedRecords(owner: ActiveNamespace, token: ContextToke
     const rows = [];
     for (const recovered of snapshot.drafts) {
       if (recovered.draft.state !== "local_saved" || !recovered.draft.v2_capture?.commit) continue;
-      rows.push(await readRecoveredCapture(db, owner, recovered.draft.draft_id, recovered));
+      const value = await readRecoveredCapture(db, owner, recovered.draft.draft_id, recovered);
+      const purgedOriginalIds: string[] = [];
+      for (const original of value.originals) {
+        // The coordinated recovery snapshot has already verified each absent
+        // binary against its receipt, link and finalized operation.
+        if ((await db.original_cleanups.get(original.id))?.phase === "purged")
+          purgedOriginalIds.push(original.local_id);
+      }
+      rows.push({ ...value, purgedOriginalIds });
     }
     return rows;
   });
