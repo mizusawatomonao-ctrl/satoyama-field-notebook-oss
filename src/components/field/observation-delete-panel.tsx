@@ -323,7 +323,12 @@ function DeletePanel({
               <p className="whitespace-pre-wrap break-words">{summary.notes}</p>
             ) : null}
             {summary.locationLabel ? <p>{summary.locationLabel}</p> : null}
-            {summary.disposal ? (
+            {summary.disposal?.previewOnly ? (
+              <p>
+                写真プレビュー {attachments?.photos ?? 0}件と動画ポスター {attachments?.videos ?? 0}
+                件を整理します。
+              </p>
+            ) : summary.disposal ? (
               <p>
                 写真 {attachments?.photos ?? 0}件・動画 {attachments?.videos ?? 0}件。 サーバー原本{" "}
                 {summary.disposal.originals}件、表示用画像 {summary.disposal.displays}
@@ -345,7 +350,9 @@ function DeletePanel({
             <p>
               {mediaId
                 ? "観察本文とほかの添付は残ります。"
-                : "観察本文と本人の修正履歴も削除します。"}
+                : summary.disposal?.previewOnly
+                  ? "観察を通常の一覧から外します。受領記録と修正履歴は残ります。"
+                  : "観察本文と本人の修正履歴も削除します。"}
               削除は元に戻せません。
             </p>
             <p>端末Vault、写真アプリ、外部に保管した原本は残ります。</p>

@@ -178,6 +178,7 @@ describe.skipIf(!STACK_AVAILABLE)("native v2 thumbnail on real Auth and Storage"
           headers.viewer!,
           headers.other!,
           { mediaId: media, reservationId: r.id, operationId: r.operation_id, sha256 },
+          caller.config.connectionString,
         );
       await admin.query(
         `update public.session_memberships set status='revoked',

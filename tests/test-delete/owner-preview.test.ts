@@ -1,10 +1,207 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, expect, it } from "vitest";
 import { admin, closeDb } from "../fixtures/m4-delivery";
 import { finalizationFixture, evidence, reserveSql, inspectSql } from "../fixtures/r3-finalization";
 import { originalBytes, originalDigest } from "../fixtures/r3-upload";
 
 afterAll(closeDb);
+it("fixes preview-only scope, keeps receipt evidence and archives only after all keys reconcile", async () => {
+  const db = await admin.connect();
+  const caller = "preview_cleanup_" + randomUUID().replaceAll("-", "");
+  try {
+    await db.query("begin");
+    const f = await finalizationFixture(db);
+    const session = randomUUID();
+    const observation = randomUUID();
+    const actor = f.actors.creator.participant;
+    await db.query("reset role");
+    await db.query("set local session_replication_role='replica'");
+    await db.query(
+      "delete from public.session_memberships where survey_id=$1 and participant_id<>$2",
+      [f.survey, actor],
+    );
+    await db.query(
+      `insert into public.observations(id,observer_id,owner_id,creator_participant_id,survey_id,client_sync_id)
+       values ($1,$2,$2,$3,$4,$5)`,
+      [observation, f.actor.subject, actor, f.survey, randomUUID()],
+    );
+    await db.query(
+      `insert into private.official_survey_create_operations(creator_participant_id,operation_id,survey_id,
+        program_id,site_id,requested_start_mode,effective_started_at,effective_time_zone,created_at)
+       values ($1,$2,$3,$4,$5,'server_time',now(),'Asia/Tokyo',now())`,
+      [actor, randomUUID(), f.survey, f.program, f.site],
+    );
+    await db.query("set local session_replication_role='origin'");
+    await db.query("insert into auth.sessions(id,user_id) values ($1,$2)", [
+      session,
+      f.actor.subject,
+    ]);
+    await db.query("select private.test_delete_manage_owner_account($1,$2,true)", [
+      f.actor.subject,
+      actor,
+    ]);
+    await db.query("update private.native_media_admission set mode='preview_only'");
+    const identity = [...evidence(f.actor), session];
+    const upload = async (action: string, intent: unknown) =>
+      (
+        await db.query("select private.owner_preview_operation($1,$2,$3,$4,$5,$6,$7) result", [
+          ...identity,
+          observation,
+          action,
+          intent,
+        ])
+      ).rows[0].result;
+    const attached = [];
+    for (const sourceMime of ["image/png", "video/mp4"]) {
+      const legacy = sourceMime === "image/png";
+      if (!legacy) await db.query("update private.owner_preview_generation set generation=2");
+      const intent = {
+        mediaId: randomUUID(),
+        operationId: randomUUID(),
+        sourceId: randomUUID(),
+        sourceSize: 100,
+        sourceMime,
+        sourceSha: "ab".repeat(32),
+        profile: sourceMime === "image/png" ? "photo-webp-v1" : "poster-webp-v1",
+        size: 66,
+        width: 8,
+        height: 6,
+        sha256: "cd".repeat(32),
+        sendTicket: randomBytes(32).toString("hex"),
+      };
+      const { path } = await upload(legacy ? "prepare" : "grant", intent);
+      const object = randomUUID();
+      await db.query(
+        `insert into storage.objects(id,bucket_id,name,version,metadata,user_metadata)
+         values ($1,'v2-previews',$2,$3,$4,$5)`,
+        [
+          object,
+          path,
+          randomUUID(),
+          { size: 66, mimetype: "image/webp" },
+          legacy ? null : { ownerPreviewSend: intent.sendTicket },
+        ],
+      );
+      const { receipt } = await upload(legacy ? "finish" : "confirm", {
+        ...intent,
+        storageObjectId: object,
+        storageKey: "v2-previews/" + path,
+      });
+      attached.push({ receipt, path });
+    }
+    await db.query(`create role ${caller} login noinherit; grant test_delete_server to ${caller}`);
+    const types = ["owner_preview_only"];
+    const {
+      rows: [authority],
+    } = await db.query(
+      "select private.disposal_configure(generation,$1,$2)::text generation from private.disposal_authority",
+      [types, caller],
+    );
+    const config = { version: 1, generation: authority.generation as string, types };
+    const admission = { allowOwner: true, disposalConfig: config };
+    const run = async (sql: string, params: unknown[]) => {
+      await db.query(
+        `set local session authorization ${caller}; set local role test_delete_server`,
+      );
+      const result = (await db.query(sql, [...identity, ...params])).rows[0].result;
+      await db.query("reset session authorization; reset role");
+      return result;
+    };
+    const ui = (action: string, media: string | null, request: string, input: unknown) =>
+      run("select private.media_disposal_ui($1,$2,$3,$4,$5,$6,$7,$8,$9) result", [
+        action,
+        observation,
+        media,
+        request,
+        input,
+      ]);
+    await db.query("savepoint missing_drain");
+    await expect(
+      ui("preview", attached[0].receipt.mediaId, randomUUID(), admission),
+    ).rejects.toThrow("disposal_unavailable");
+    await db.query("rollback to savepoint missing_drain");
+    await db.query(
+      `insert into private.media_disposal_drain_receipts(bucket,path,catalog_identity,operation_id,
+       after_attempt,verified_at,valid_until,evidence_reference)
+       values('v2-previews',$1,private.media_disposal_catalog('v2-previews',$1),$2,0,
+       clock_timestamp(),clock_timestamp()+interval '1 minute','synthetic verified legacy receipt')`,
+      [attached[0].path, attached[0].receipt.operationId],
+    );
+    for (const media of [attached[0].receipt.mediaId, null]) {
+      const request = randomUUID();
+      const { manifest, summary } = await ui("preview", media, request, admission);
+      expect(summary.disposal).toMatchObject({
+        previewOnly: true,
+        wholeObservation: media === null,
+        displays: 1,
+      });
+      const job = await ui("confirm", media, request, {
+        ...admission,
+        manifest,
+        confirmed: true,
+        confirmationVersion: 3,
+        expiresMs: Date.now() + 20_000,
+      });
+      expect(job.children).toHaveLength(1);
+      const [child] = job.children;
+      const [key] = child.keys;
+      const step = (action: string, childId: string | null, input: unknown) =>
+        run("select private.media_disposal_step($1,$2,$3,$4,$5,$6,$7,$8) result", [
+          job.jobId,
+          action,
+          childId,
+          input,
+        ]);
+      expect(await step("begin", null, admission)).toEqual({ state: "started" });
+      const claim = randomUUID();
+      expect(await step("claim", child.jobId, { ...key, claim })).toEqual({ state: "claimed" });
+      // Model the Storage catalogue transaction here. Real HTTP readback and
+      // response loss are exercised by the disposable Storage fixture.
+      await db.query("set local session_replication_role='replica'");
+      await db.query("delete from storage.objects where bucket_id='v2-previews' and name=$1", [
+        key.path,
+      ]);
+      await db.query("set local session_replication_role='origin'");
+      expect(
+        await step("absent", child.jobId, { ...key, proof: "authorized_storage_get" }),
+      ).toEqual({ state: "absent" });
+      expect(await step("finalize", null, null)).toMatchObject({ state: "done" });
+      expect(await ui("inspect", media, request, null)).toMatchObject({ state: "done" });
+      if (media) {
+        expect(await upload("list", {})).toEqual([
+          { mediaId: attached[1].receipt.mediaId, profile: "poster-webp-v1" },
+        ]);
+        expect((await upload("read", { mediaId: attached[1].receipt.mediaId })).receipt).toEqual(
+          attached[1].receipt,
+        );
+      }
+    }
+    expect(
+      (await db.query("select archived_at from public.observations where id=$1", [observation]))
+        .rows[0].archived_at,
+    ).toBeTruthy();
+    expect(
+      (
+        await db.query(
+          `select count(*)::int count from private.owner_preview_sources s
+       join private.owner_preview_receipts r using (media_id,operation_id,storage_path) where s.observation_id=$1`,
+          [observation],
+        )
+      ).rows[0].count,
+    ).toBe(2);
+    expect(
+      (
+        await db.query("select 1 from private.media_upload_reservations where id=$1", [
+          f.reservation.id,
+        ])
+      ).rowCount,
+    ).toBe(1);
+  } finally {
+    await db.query("rollback");
+    db.release();
+  }
+});
+
 it("orders closed original admission, recovery, owner preview receipts and revocation", async () => {
   const db = await admin.connect();
   const denied = async (sql: string, args: unknown[] = []) => {
@@ -199,6 +396,54 @@ it("orders closed original admission, recovery, owner preview receipts and revoc
     ]);
     await denied(sql, args("read"));
     await db.query("reset role");
+    const pending = { ...intent, mediaId: randomUUID(), operationId: randomUUID() };
+    const late = await run("prepare", pending);
+    await db.query("update private.owner_preview_generation set generation=2");
+    expect((await run("release", { mediaId: id })).receipt).toEqual(receipt);
+    await denied(
+      "insert into storage.objects(bucket_id,name,version) values ('v2-previews',$1,$2)",
+      [late.path, randomUUID()],
+    );
+    const ticket = randomBytes(32).toString("hex");
+    const next = {
+      ...intent,
+      mediaId: randomUUID(),
+      operationId: randomUUID(),
+      sendTicket: ticket,
+    };
+    const grant = await run("grant", next);
+    expect(grant).toMatchObject({ generation: 2, granted: true, receipt: null });
+    expect(
+      await run("grant", { ...next, sendTicket: randomBytes(32).toString("hex") }),
+    ).toMatchObject({ generation: 2, granted: false, receipt: null });
+    const final =
+      "insert into storage.objects(id,bucket_id,name,version,metadata,user_metadata) values ($1,'v2-previews',$2,$3,$4,$5)";
+    const object = randomUUID();
+    const version = randomUUID();
+    const registration = [object, grant.path, version, { size: 32, mimetype: "image/webp" }];
+    await denied(final, [...registration, { ownerPreviewSend: randomBytes(32).toString("hex") }]);
+    await db.query(final, [...registration, { ownerPreviewSend: ticket }]);
+    await denied(sql, args("finish", next));
+    expect((await run("inspect", next)).receipt).toBeNull();
+    await denied(
+      sql,
+      args("confirm", {
+        ...next,
+        storageObjectId: randomUUID(),
+        storageKey: "v2-previews/" + grant.path,
+      }),
+    );
+    expect(
+      (
+        await run("confirm", {
+          ...next,
+          storageObjectId: object,
+          storageKey: "v2-previews/" + grant.path,
+        })
+      ).receipt,
+    ).toMatchObject({ mediaId: next.mediaId, operationId: next.operationId });
+    await denied("update storage.objects set version=$2 where id=$1", [object, randomUUID()]);
+    await denied("delete from storage.objects where id=$1", [object]);
     await db.query("set local session_replication_role='replica'");
     await db.query(
       "update public.session_memberships set generation=generation+1 where survey_id=$1 and participant_id=$2",

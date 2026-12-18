@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { createUploadDb, uploadDbConfig } from "@/lib/media/native-v2/db";
 import { createUploadIdentityVerifier } from "@/lib/media/native-v2/identity";
@@ -14,6 +15,15 @@ const headers = {
   "X-Content-Type-Options": "nosniff",
 };
 const snapshot = z.strictObject({ path: z.string(), receipt: previewReceipt.nullable() });
+const sendGrant = z.union([
+  z.object({ generation: z.literal(1) }),
+  z.object({ generation: z.literal(2), granted: z.boolean(), path: z.string() }),
+]);
+const storageReceipt = z.object({ Id: z.uuid(), Key: z.string() });
+function hasScope(token: string, scope: string) {
+  const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
+  return claims.role === "anon" && claims.sfn_storage_scope === scope;
+}
 const json = (v: unknown) => Response.json(v, { headers });
 async function handle(request: Request) {
   if (process.env.V2_PREVIEW_ONLY_ENABLED !== "true" || request.headers.has("range"))
@@ -22,10 +32,7 @@ async function handle(request: Request) {
     const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
     const key = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!;
     const credential = process.env.OWNER_PREVIEW_STORAGE_TOKEN;
-    if (!credential) return uploadRefusal(503);
-    const claims = JSON.parse(Buffer.from(credential.split(".")[1], "base64url").toString());
-    if (claims.role !== "anon" || claims.sfn_storage_scope !== "owner_preview_v1")
-      return uploadRefusal(503);
+    if (!credential || !hasScope(credential, "owner_preview_v1")) return uploadRefusal(503);
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(45_000)]);
     const verify = createUploadIdentityVerifier(url, key);
     const identity = await verify(request, signal);
@@ -33,10 +40,10 @@ async function handle(request: Request) {
     const db = createUploadDb(uploadDbConfig());
     const params = new URL(request.url).searchParams;
     const observation = z.uuid().parse(params.get("observation"));
-    const storage = (path: string, init: RequestInit = {}) =>
+    const storage = (path: string, init: RequestInit = {}, token = credential) =>
       fetch(new URL("/storage/v1/object/" + path, url), {
         ...init,
-        headers: { apikey: key, Authorization: "Bearer " + credential, ...init.headers },
+        headers: { apikey: key, Authorization: "Bearer " + token, ...init.headers },
         cache: "no-store",
         redirect: "error",
         signal,
@@ -81,6 +88,7 @@ async function handle(request: Request) {
     );
     if (intent.observationId !== observation) return uploadRefusal(400);
     const recover = params.get("action") === "inspect";
+    const expectedPath = intent.mediaId + "/" + intent.operationId + ".webp";
     if (!recover) {
       if ((await execute("authorize", intent)) !== true) return uploadRefusal();
       const bytes = await readPreviewBody(request, signal);
@@ -92,6 +100,65 @@ async function handle(request: Request) {
         measured.height !== intent.height
       )
         return uploadRefusal(400);
+      const writer = process.env.OWNER_PREVIEW_UPLOAD_STORAGE_TOKEN;
+      if (writer) {
+        if (!hasScope(writer, "owner_preview_upload_v2")) return uploadRefusal(503);
+        const sendTicket = randomBytes(32).toString("hex");
+        const operation = { ...intent, sendTicket };
+        const authorization = await execute("grant", operation);
+        const completed = snapshot.safeParse(authorization);
+        if (
+          completed.success &&
+          completed.data.receipt &&
+          matchesPreview(completed.data.receipt, intent)
+        )
+          return json(completed.data.receipt);
+        const grant = sendGrant.parse(authorization);
+        if (grant.generation === 2) {
+          if (!grant.granted || grant.path !== expectedPath) return uploadRefusal(503);
+          const result = await storage(
+            "v2-previews/" + grant.path,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "image/webp",
+                "x-upsert": "false",
+                "x-metadata": Buffer.from(
+                  JSON.stringify({ ownerPreviewSend: sendTicket }),
+                ).toString("base64"),
+                "Cache-Control": "no-store",
+              },
+              body: new Uint8Array(bytes),
+            },
+            writer,
+          );
+          if (!result.ok) {
+            await result.body?.cancel();
+            return uploadRefusal(503);
+          }
+          const evidence = storageReceipt.parse(await result.json());
+          if (evidence.Key !== "v2-previews/" + expectedPath) return uploadRefusal(503);
+          await verifyImage(
+            await storage("authenticated/" + evidence.Key),
+            { size: intent.size, sha: intent.sha256, mime: "image/webp" },
+            signal,
+          );
+          const final = snapshot.parse(
+            await execute("confirm", {
+              ...operation,
+              storageObjectId: evidence.Id,
+              storageKey: evidence.Key,
+            }),
+          );
+          if (
+            final.path !== expectedPath ||
+            !final.receipt ||
+            !matchesPreview(final.receipt, intent)
+          )
+            return uploadRefusal(503);
+          return json(final.receipt);
+        }
+      }
       const prepared = snapshot.parse(await execute("prepare", intent));
       if (prepared.path !== intent.mediaId + "/" + intent.operationId + ".webp")
         return uploadRefusal();
@@ -109,8 +176,8 @@ async function handle(request: Request) {
       }
     }
     const current = snapshot.parse(await execute("inspect", intent));
-    if (current.path !== intent.mediaId + "/" + intent.operationId + ".webp")
-      return uploadRefusal();
+    if (current.path !== expectedPath) return uploadRefusal();
+    if (current.receipt && matchesPreview(current.receipt, intent)) return json(current.receipt);
     const stored = await storage("authenticated/v2-previews/" + current.path);
     await verifyImage(
       stored,

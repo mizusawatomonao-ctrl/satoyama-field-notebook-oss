@@ -68,6 +68,7 @@ export const summarySchema = z
         displays: z.number().int().nonnegative(),
         migrationEvidence: z.boolean(),
         wholeObservation: z.boolean(),
+        previewOnly: z.literal(true).optional(),
       })
       .optional(),
     attachments: z

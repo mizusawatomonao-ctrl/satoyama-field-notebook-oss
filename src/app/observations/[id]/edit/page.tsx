@@ -250,6 +250,14 @@ export default async function EditObservationPage({
               generateThumbnail={user.is_anonymous === false && nativeThumbnailAllowed(user.id)}
               showThumbnails={displayMode !== "off"}
               photoDeleteEnabled={photoDeleteEnabled()}
+              previewDisposalSurvey={
+                showObservationDelete &&
+                readDisposalAuthority(process.env.TEST_DELETE_DISPOSAL_AUTHORITY)?.types.includes(
+                  "owner_preview_only",
+                )
+                  ? survey.id
+                  : undefined
+              }
               retiredAttachmentDeleteEnabled={
                 observationDeleteEnabled() &&
                 readDisposalAuthority(process.env.TEST_DELETE_DISPOSAL_AUTHORITY)?.types.includes(

@@ -385,7 +385,13 @@ function CleanupBody({
                       写真 {p.attachments?.photos ?? 0}件・動画 {p.attachments?.videos ?? 0}件
                     </p>
                     {p.locationLabel ? <p>{p.locationLabel}</p> : null}
-                    {p.disposal ? (
+                    {p.disposal?.previewOnly ? (
+                      <p>
+                        写真プレビュー・動画ポスター {p.disposal.displays}件を整理します。
+                        {p.disposal.wholeObservation ? " 観察を通常の一覧から外します。" : ""}
+                        原本と受領記録は残ります。
+                      </p>
+                    ) : p.disposal ? (
                       <p>
                         サーバー原本 {p.disposal.originals}件、表示用画像 {p.disposal.displays}
                         件を削除します。

@@ -74,7 +74,7 @@ it("Media gateway uses its own bearer verification without cookie refresh or log
   expect(response.headers.get("cache-control")).toBe("private, no-store");
 });
 
-it.each(["/api/media/native-v2", "/api/media/original-custody"])(
+it.each(["/api/media/native-v2", "/api/media/original-custody", "/api/media/owner-preview"])(
   "uses the bearer verification for %s without cookie refresh or login redirect",
   async (path) => {
     const response = await proxy(new NextRequest(`https://app.test${path}`));

@@ -5,6 +5,7 @@ const types = [
   "migrated_empty_observation",
   "migrated_media",
   "mixed_observation",
+  "owner_preview_only",
   "retired_preview",
 ] as const;
 const authority = z.strictObject({
