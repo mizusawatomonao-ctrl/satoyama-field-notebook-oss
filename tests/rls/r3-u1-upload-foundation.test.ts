@@ -114,11 +114,22 @@ describe("R3-U1 inactive native Media foundation", () => {
       ["private_buckets_update_own_folder", "UPDATE"],
       ["v2_media_reserved_standard_upload", "INSERT"],
     ]);
+    const generationSchema = previewSchema
+      ? (
+          await admin.query<{ installed: boolean }>(
+            "select to_regclass('private.owner_preview_generation') is not null as installed",
+          )
+        ).rows[0].installed
+      : false;
     for (const p of policies.filter((p) => p.policyname.startsWith("owner_preview_storage_"))) {
       expect(p.roles).toEqual(["anon"]);
       const expression = p.with_check ?? p.qual;
       expect(expression).toContain("v2-previews");
-      expect(expression).toContain("owner_preview_worker_key(name)");
+      expect(expression).toContain(
+        generationSchema && p.cmd === "INSERT"
+          ? "owner_preview_admit_upload(name)"
+          : "owner_preview_worker_key(name)",
+      );
       expect(expression).toContain("storage.object.upload");
       if (p.cmd === "SELECT") expect(expression).toContain("storage.object.get_authenticated");
     }
