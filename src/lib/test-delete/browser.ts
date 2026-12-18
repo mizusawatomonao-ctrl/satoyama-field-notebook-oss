@@ -235,13 +235,15 @@ export async function inspectReceipts(
       );
       if (currentList.status !== "listed") throw new Error("test_delete_unavailable");
       if (indexEntry) {
-        if (
-          !currentList.jobs.some(
-            (job) => job.requestId === value.requestId && sameTarget(job, value),
-          )
-        )
-          throw new Error("test_delete_unavailable");
-        const job = { ...value, status: "needs_check" as const };
+        const currentEntry = currentList.jobs.find(
+          (job) => job.requestId === value.requestId && sameTarget(job, value),
+        );
+        if (!currentEntry) throw new Error("test_delete_unavailable");
+        const job: DeleteJob = {
+          ...value,
+          status: "needs_check",
+          ...(currentEntry.lastConfirmedAt && { lastConfirmedAt: currentEntry.lastConfirmedAt }),
+        };
         jobs.set(job.requestId, job);
         onJob?.(job);
       }
@@ -256,6 +258,8 @@ export async function inspectReceipts(
       (!bundle && !indexEntry && !["done", "processing"].includes(result.status))
     )
       continue;
+    const lastConfirmedAt =
+      ("lastConfirmedAt" in result && result.lastConfirmedAt) || indexEntry?.lastConfirmedAt;
     const job: DeleteJob = {
       ...value,
       ...(persisted && { requestId: persisted }),
@@ -267,9 +271,7 @@ export async function inspectReceipts(
           : "needs_check",
       ...("checkedAt" in result && result.checkedAt ? { checkedAt: result.checkedAt } : {}),
       ...("previewOnly" in result && result.previewOnly ? { previewOnly: true as const } : {}),
-      ...("lastConfirmedAt" in result && result.lastConfirmedAt
-        ? { lastConfirmedAt: result.lastConfirmedAt }
-        : {}),
+      ...(lastConfirmedAt && { lastConfirmedAt }),
     };
     const previous = jobs.get(job.requestId);
     if (previous && previous.observationId !== job.observationId)

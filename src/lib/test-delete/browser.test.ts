@@ -246,6 +246,9 @@ test("a lost inspection response can only restore history through an exact read-
   const { observationId, requestId } = target();
   const lastConfirmedAt = "2026-12-14T13:39:21Z";
   const listed = [{ observationId, requestId, status: "needs_check" as const, lastConfirmedAt }];
+  transport.mockResolvedValueOnce(Response.json({ status: "needs_check", requestId }));
+  expect(await inspectObservationReceipts(namespace, signal(), listed)).toEqual(listed);
+  transport.mockClear();
   transport
     .mockRejectedValueOnce(new DOMException("Request expired", "TimeoutError"))
     .mockResolvedValueOnce(Response.json({ status: "needs_check", requestId, lastConfirmedAt }));
