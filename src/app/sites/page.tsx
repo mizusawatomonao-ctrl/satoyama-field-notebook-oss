@@ -2,6 +2,7 @@ import Link from "next/link";
 import { listSites } from "@/lib/field/site-access";
 import { verifySession } from "@/lib/auth/dal";
 import { SiteForm } from "@/components/field/site-form";
+import { UpperCleanupRecovery } from "@/components/field/upper-cleanup";
 import { Card, EmptyState, Page, PageHeader } from "@/components/ui";
 
 export default async function SitesPage() {
@@ -11,6 +12,7 @@ export default async function SitesPage() {
   return (
     <Page>
       <PageHeader title="サイト" back={{ href: "/", label: "ホーム" }} />
+      <UpperCleanupRecovery group="place" />
       <Card title="サイト一覧">
         {sites && sites.length > 0 ? (
           <ul className="divide-y divide-current/10">

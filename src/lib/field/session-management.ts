@@ -42,6 +42,11 @@ export function listLeaderProgramsForSessionManagementSafe(client: Client) {
     client.rpc("list_leader_programs_for_session_management_safe"),
   );
 }
+export function listProgramNamesForAdministration(client: Client) {
+  return read(z.array(z.strictObject({ id: uuid, name: z.string() })), () =>
+    client.rpc("list_program_names_for_administration"),
+  );
+}
 export async function listOfficialSessionsForManagementSafe(client: Client, programId: string) {
   if (!uuid.safeParse(programId).success) return null;
   const sessions = await read(z.array(managedSessionSummarySchema), () =>
@@ -64,6 +69,17 @@ export function getOfficialSessionRosterSafe(client: Client, surveyId: string) {
   if (!uuid.safeParse(surveyId).success) return Promise.resolve(null);
   return read(sessionRosterSchema, () =>
     client.rpc("get_official_session_roster_safe", { p_survey_id: surveyId }),
+  );
+}
+export function getOfficialSurveyEditFields(client: Client, surveyId: string) {
+  return read(
+    z.strictObject({
+      weather: z.string().nullable(),
+      air_temperature_c: z.number().nullable(),
+      notes: z.string().nullable(),
+      updated_at: z.iso.datetime({ offset: true }),
+    }),
+    () => client.rpc("get_official_survey_edit_fields", { p_survey_id: surveyId }),
   );
 }
 export async function verifyParticipantCodeForSession(

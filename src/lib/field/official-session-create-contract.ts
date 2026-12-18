@@ -29,7 +29,7 @@ export const officialCreateSchema = startSurveySchema
 
 export type OfficialCreateResult =
   | { redirectTo: string; surveyId: string }
-  | { error: string; kind: "invalid" | "denied" | "conflict" | "uncertain" };
+  | { error: string; kind: "invalid" | "denied" | "conflict" | "uncertain" | "disposed" };
 
 export const uncertainCreateMessage =
   "作成結果を確認できません。同じ操作を再試行してください。入力を変更する場合は、新しい操作を開始してください。";

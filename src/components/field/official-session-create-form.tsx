@@ -126,7 +126,17 @@ function MountedCreateForm({
           /* mounted success still works */
         }
         window.location.assign(result.redirectTo);
-      } else setError(result.error);
+      } else {
+        if (result.kind === "disposed") {
+          setOperation(null);
+          try {
+            if (storageKey) sessionStorage.removeItem(storageKey);
+          } catch {
+            // The durable terminal still prevents the original operation from replaying.
+          }
+        }
+        setError(result.error);
+      }
     } catch {
       setError(uncertainCreateMessage);
     } finally {

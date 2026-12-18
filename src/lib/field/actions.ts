@@ -29,6 +29,7 @@ import {
   firstIssueMessage,
   locationSchema,
   siteSchema,
+  startSurveySchema,
   updateObservationSchema,
   updateSiteSchema,
   type FormState,
@@ -77,6 +78,101 @@ export async function createLocation(_prev: FormState, formData: FormData): Prom
     };
   }
   revalidatePath(`/sites/${input.site_id}`);
+  return {};
+}
+
+export async function updateLocation(_prev: FormState, formData: FormData): Promise<FormState> {
+  const input = parse(locationSchema.extend({ location_id: z.uuid() }), formData);
+  if (isError(input)) return input;
+  const { supabase } = await verifySession();
+  const { error } = await supabase.rpc("correct_unused_location", {
+    p_site_id: input.site_id,
+    p_location_id: input.location_id,
+    p_parent_location_id: input.parent_location_id,
+    p_location_type: input.location_type,
+    p_code: input.code,
+    p_name: input.name,
+  });
+  if (error) {
+    return {
+      error:
+        error.code === "23505"
+          ? "同じコードの地点がこのサイトに既にあります。"
+          : error.code === "23514"
+            ? "親地点の指定を確認してください。"
+            : "この地点を編集できません。現在の管理権限と未使用であることを確認してください。",
+    };
+  }
+  revalidatePath(`/sites/${input.site_id}`);
+  redirect(`/sites/${input.site_id}`);
+}
+
+export async function correctProgramName(_prev: FormState, formData: FormData): Promise<FormState> {
+  const input = parse(
+    z.object({
+      program_id: z.uuid(),
+      expected_name: z.string().min(1),
+      name: z.string().trim().min(1, "Program名を入力してください。").max(200),
+      reason: z.string().trim().min(1, "訂正理由を入力してください。").max(2000),
+    }),
+    formData,
+  );
+  if (isError(input)) return input;
+  const { supabase } = await verifySession();
+  const { error } = await supabase.rpc("correct_program_name", {
+    p_program_id: input.program_id,
+    p_expected_name: input.expected_name,
+    p_name: input.name,
+    p_reason: input.reason,
+  });
+  if (error) {
+    return {
+      error:
+        error.code === "40001"
+          ? "Program名が変更されました。ページを再読み込みして確認してください。"
+          : "Program名を保存できませんでした。",
+    };
+  }
+  revalidatePath("/management/sessions");
+  return {};
+}
+
+export async function updateOfficialSurveyMetadata(
+  _prev: FormState,
+  formData: FormData,
+): Promise<FormState> {
+  const input = parse(
+    startSurveySchema
+      .pick({
+        weather: true,
+        air_temperature_c: true,
+        notes: true,
+      })
+      .extend({
+        survey_id: z.uuid(),
+        updated_at: z.iso.datetime({ offset: true }),
+      }),
+    formData,
+  );
+  if (isError(input)) return input;
+  const { supabase } = await verifySession();
+  const { error } = await supabase.rpc("update_official_survey_metadata", {
+    p_survey_id: input.survey_id,
+    p_expected_updated_at: input.updated_at,
+    p_weather: input.weather,
+    p_air_temperature_c: input.air_temperature_c,
+    p_notes: input.notes,
+  });
+  if (error) {
+    return {
+      error:
+        error.code === "40001"
+          ? "調査情報が変更されました。ページを再読み込みして確認してください。"
+          : "調査情報を保存できませんでした。",
+    };
+  }
+  revalidatePath(`/surveys/${input.survey_id}`);
+  revalidatePath(`/management/sessions/${input.survey_id}`);
   return {};
 }
 

@@ -92,6 +92,7 @@ describe("G1 server pages through the real strict F adapters", () => {
     expect(mocks.rpc.mock.calls.map(([name]) => name)).toEqual([
       "list_leader_programs_for_session_management_safe",
       "list_active_leader_programs_safe",
+      "list_program_names_for_administration",
       "list_official_sessions_for_management_safe",
     ]);
     expect(mocks.rpc).toHaveBeenLastCalledWith("list_official_sessions_for_management_safe", {
@@ -101,7 +102,7 @@ describe("G1 server pages through the real strict F adapters", () => {
     expect(mocks.from).not.toHaveBeenCalled();
   });
 
-  it("renders safe identity and H2 roster using only exact-context/roster RPCs", async () => {
+  it("renders safe identity and H2 roster without exposing unauthorized edit fields", async () => {
     const html = renderToStaticMarkup(await renderContext());
     for (const value of [
       id,
@@ -118,6 +119,7 @@ describe("G1 server pages through the real strict F adapters", () => {
     expect(mocks.rpc.mock.calls).toEqual([
       ["get_official_session_management_context", { p_survey_id: id }],
       ["get_official_session_roster_safe", { p_survey_id: id }],
+      ["get_official_survey_edit_fields", { p_survey_id: id }],
     ]);
     expect(mocks.from).not.toHaveBeenCalled();
   });

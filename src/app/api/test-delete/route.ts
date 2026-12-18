@@ -5,6 +5,8 @@ import { createOwnerObservationDeleteServer } from "@/lib/test-delete/observatio
 import { createOwnerDeleteServer } from "@/lib/test-delete/owner-server";
 import { photoDeleteInput } from "@/lib/test-delete/photo-contract";
 import { createOwnerPhotoDeleteServer, photoDeleteEnabled } from "@/lib/test-delete/photo-server";
+import { upperInput } from "@/lib/test-delete/upper-contract";
+import { createUpperCleanupServer } from "@/lib/test-delete/upper-server";
 import { TestDeleteListError } from "@/lib/test-delete/server";
 
 export const runtime = "nodejs";
@@ -56,6 +58,11 @@ export async function POST(request: Request) {
   try {
     const text = await boundedBody(request);
     const raw = JSON.parse(text);
+    if (raw?.scope === "upper") {
+      const result = await createUpperCleanupServer()(request, upperInput.parse(raw));
+      if (result.status === "unavailable" || result.status === "needs_check") await refusalFloor();
+      return reply(result);
+    }
     const photo = photoDeleteInput.safeParse(raw);
     const bundle = typeof raw?.action === "string" && raw.action.startsWith("observation_");
     const bundleInput =

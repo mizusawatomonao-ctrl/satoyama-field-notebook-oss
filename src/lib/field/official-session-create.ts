@@ -102,6 +102,9 @@ export async function submitOfficialCreation(
       p_client_sync_id: input.client_sync_id,
     });
     if (error) {
+      if (error.code === "P0001" && error.message === "official_session_disposed") {
+        return { kind: "disposed", error: "この作成操作の公式セッションは整理済みです。" };
+      }
       if (error.code === "42501")
         return { kind: "denied", error: "現在の Program・サイト権限では作成できません。" };
       if (error.code === "22023" && error.message === "official_session_idempotency_conflict")

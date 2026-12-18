@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 vi.mock("server-only", () => ({}));
 const run = vi.hoisted(() => vi.fn());
 const observation = vi.hoisted(() => vi.fn());
+const upper = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/test-delete/upper-server", () => ({ createUpperCleanupServer: () => upper }));
 vi.mock("@/lib/test-delete/owner-server", () => ({ createOwnerDeleteServer: () => run }));
 vi.mock("@/lib/test-delete/observation-server", () => ({
   createOwnerObservationDeleteServer: () => observation,
@@ -137,4 +139,25 @@ test("observation list failures report only a fixed server stage and reason", as
   } finally {
     warn.mockRestore();
   }
+});
+
+test("upper cleanup accepts a strict typed target and requires explicit unused confirmation", async () => {
+  const data = {
+    scope: "upper",
+    kind: "survey",
+    targetId: "11111111-1111-4111-8111-111111111111",
+    requestId: "22222222-2222-4222-8222-222222222222",
+  };
+  upper.mockResolvedValueOnce({ status: "preview", proof: "sealed-proof", label: data.targetId });
+  expect(await (await POST(request({ ...data, action: "preview" }))).json()).toEqual({
+    status: "preview",
+    proof: "sealed-proof",
+    label: data.targetId,
+  });
+  expect(upper).toHaveBeenCalledWith(expect.any(Request), { ...data, action: "preview" });
+  upper.mockClear();
+  expect(
+    await (await POST(request({ ...data, action: "confirm", proof: "sealed-proof" }))).json(),
+  ).toEqual({ status: "unavailable" });
+  expect(upper).not.toHaveBeenCalled();
 });

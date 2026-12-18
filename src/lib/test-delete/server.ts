@@ -3,6 +3,7 @@ import { Client, type ClientConfig } from "pg";
 import { deliveryDbConfig } from "../media/delivery/db";
 import { createUploadIdentityVerifier } from "../media/native-v2/identity";
 import type { UploadIdentity } from "../media/native-v2/protocol";
+import type { UpperInput } from "./upper-contract";
 
 export const DELETE_CALLER_CHECK = `select session_user=current_user and
   not r.rolsuper and not r.rolinherit and not r.rolcreaterole and not r.rolcreatedb
@@ -158,6 +159,30 @@ export function createTestDeleteDb(config: ClientConfig) {
         ],
         action === "list",
       );
+    },
+    upperUi(identity: UploadIdentity, input: UpperInput, config: unknown, digest: string | null) {
+      if (identity.anonymous || !identity.authSessionId) throw new Error("test_delete_unavailable");
+      const actor = [
+        identity.subject,
+        identity.expiresAt,
+        identity.binding,
+        identity.authSessionId,
+      ];
+      if (input.action === "programs") {
+        return transaction("select private.upper_cleanup_programs($1,$2,$3,$4,$5) payload", [
+          ...actor,
+          config,
+        ]);
+      }
+      return transaction("select private.upper_cleanup($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) payload", [
+        ...actor,
+        input.action,
+        input.kind,
+        input.targetId,
+        input.requestId,
+        digest,
+        config,
+      ]);
     },
     candidate(identity: UploadIdentity, observationId: string, marked: boolean | undefined) {
       if (identity.anonymous || !identity.authSessionId) throw new Error("test_delete_unavailable");

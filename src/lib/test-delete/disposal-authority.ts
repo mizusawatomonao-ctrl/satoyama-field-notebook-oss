@@ -7,6 +7,10 @@ const types = [
   "mixed_observation",
   "owner_preview_only",
   "retired_preview",
+  "upper_location",
+  "upper_program",
+  "upper_site",
+  "upper_survey",
 ] as const;
 const authority = z.strictObject({
   version: z.literal(1),
@@ -19,7 +23,7 @@ const authority = z.strictObject({
 });
 
 export function readDisposalAuthority(value: string | undefined) {
-  if (!value || value.length > 256) return null;
+  if (!value || value.length > 384) return null;
   try {
     const result = authority.safeParse(JSON.parse(value));
     // JSON.parse keeps only the last occurrence of a duplicate property.
