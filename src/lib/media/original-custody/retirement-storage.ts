@@ -6,14 +6,14 @@ import { IMAGE_DERIVATIVE_PROFILES } from "../image-derivatives";
 import { hashBytes, safeWebp } from "./browser";
 import { derivativeKind, sha256 } from "./contract";
 
-const locator = z.object({
-  bucket: z.enum(["media", "v2-media"]),
+export const disposalStorageLocator = z.object({
+  bucket: z.enum(["media", "v2-media", "v2-previews"]),
   path: z
     .string()
     .regex(/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/)
     .refine((path) => !path.split("/").some((part) => part === "." || part === "..")),
 });
-export const disposalStorageLocator = locator;
+const locator = disposalStorageLocator.extend({ bucket: z.enum(["media", "v2-media"]) });
 const display = locator.extend({
   kind: derivativeKind,
   size: z
@@ -36,7 +36,7 @@ export const retirementManifest = locator.extend({
   displays: z.array(display).min(1).max(3),
 });
 export type RetirementManifest = z.infer<typeof retirementManifest>;
-export const disposalStorageObject = locator.extend({
+export const disposalStorageObject = disposalStorageLocator.extend({
   size: z.number().int().positive(),
   mime: z.string().min(1),
   sha256,
@@ -59,7 +59,7 @@ export function createRetirementStorage(url: string, key: string, transport = fe
   )
     throw new Error("storage_unavailable");
 
-  async function get(object: z.infer<typeof locator>, signal: AbortSignal) {
+  async function get(object: z.infer<typeof disposalStorageLocator>, signal: AbortSignal) {
     const path = object.path.split("/").map(encodeURIComponent).join("/");
     const response = await transport(
       `${base.origin}/storage/v1/object/authenticated/${object.bucket}/${path}`,
@@ -145,8 +145,8 @@ export function createRetirementStorage(url: string, key: string, transport = fe
   return {
     original: inspectExact,
     inspectExact,
-    async isAbsent(object: z.infer<typeof locator>, signal: AbortSignal) {
-      const response = await get(locator.parse(object), signal);
+    async isAbsent(object: z.infer<typeof disposalStorageLocator>, signal: AbortSignal) {
+      const response = await get(disposalStorageLocator.parse(object), signal);
       await response?.body?.cancel();
       return response === null;
     },

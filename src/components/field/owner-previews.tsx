@@ -7,6 +7,7 @@ import { bindingKey, installationRuntime } from "@/lib/installation/runtime";
 import { previewProfile } from "@/lib/media/owner-preview/contract";
 import { withNativeMediaContext } from "@/lib/media/native-v2/browser";
 import { syncedDerivativeCache } from "@/lib/media/synced-derivative-cache";
+import { ObservationDeletePanel } from "./observation-delete-panel";
 
 const entries = z.array(z.strictObject({ mediaId: z.uuid(), profile: previewProfile }));
 export function OwnerPreviews({
@@ -14,11 +15,13 @@ export function OwnerPreviews({
   first = false,
   images = true,
   revision = 0,
+  disposal,
 }: {
   observation: string;
   first?: boolean;
   images?: boolean;
   revision?: number;
+  disposal?: { surveyId: string; timeZone: string };
 }) {
   const { namespace, loading, error } = useActiveNamespace();
   const identity = useSyncExternalStore(
@@ -31,8 +34,13 @@ export function OwnerPreviews({
     },
     () => "",
   );
-  const [view, setView] = useState<{ key: string; urls: string[]; count: number }>();
+  const [view, setView] = useState<{
+    key: string;
+    urls: string[];
+    items: z.infer<typeof entries>;
+  }>();
   const [pageEpoch, setPageEpoch] = useState(0);
+  const [disposed, setDisposed] = useState<string>();
   useEffect(() => {
     const refresh = () => setPageEpoch((n) => n + 1);
     for (const event of ["online", "offline", "pageshow", "pagehide"])
@@ -111,7 +119,7 @@ export function OwnerPreviews({
           if (!(await fence.verify())) throw new Error("preview_display_invalidated");
           context.assertCurrent();
         }
-      if (!abort.signal.aborted) setView({ key, urls: [...urls], count: available.length });
+      if (!abort.signal.aborted) setView({ key, urls: [...urls], items: available });
     }).catch(() => {
       urls.forEach((url) => syncedDerivativeCache.releaseUrl(url));
       if (!abort.signal.aborted) setView(undefined);
@@ -121,11 +129,14 @@ export function OwnerPreviews({
       urls.forEach((url) => syncedDerivativeCache.releaseUrl(url));
     };
   }, [namespace, identity, key, loading, error, images, observation, first]);
-  if (!identity || loading || error || view?.key !== key || !view.count) return null;
+  if (!identity || loading || error) return null;
+  const items = view?.key === key ? view.items : [];
+  if (!items.length && disposed !== identity) return null;
   return (
-    <span className="block space-y-2">
-      <span>本人提供プレビュー {view.count}件</span>
-      {view.urls
+    <div className="space-y-2">
+      {disposed === identity && <p role="status">プレビューの整理が完了しました。</p>}
+      {!!items.length && <span>本人提供プレビュー {items.length}件</span>}
+      {(view?.key === key ? view.urls : [])
         .filter((url) => syncedDerivativeCache.ownsUrl(url))
         .map((url) => (
           // Render only the revocable local URL issued by the authorized cache.
@@ -139,11 +150,30 @@ export function OwnerPreviews({
             alt="本人の観察プレビュー"
           />
         ))}
-      {!first && (
+      {!first && !!items.length && (
         <span className="block">
           原本は本人保管。サーバーに原本がないため、原本の保存・EXIF表示・動画再生は利用できません。
         </span>
       )}
-    </span>
+      {!first &&
+        disposal &&
+        items.map((item, index) => (
+          <details key={item.mediaId}>
+            <summary className="min-h-11 cursor-pointer py-2">
+              {index + 1}件目の
+              {item.profile === "poster-webp-v1" ? "動画ポスター" : "写真プレビュー"}を整理
+            </summary>
+            <ObservationDeletePanel
+              {...disposal}
+              observationId={observation}
+              mediaId={item.mediaId}
+              onDisposed={() => {
+                setDisposed(identity);
+                setPageEpoch((n) => n + 1);
+              }}
+            />
+          </details>
+        ))}
+    </div>
   );
 }

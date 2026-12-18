@@ -237,6 +237,13 @@ export default async function setup() {
         "utf8",
       ),
     );
+    if (!(await db.query("select to_regclass('private.owner_preview_attempts') t")).rows[0].t)
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261217153403_owner_preview_only_disposal.sql",
+          "utf8",
+        ),
+      );
   } finally {
     await db.end();
   }

@@ -47,6 +47,7 @@ export async function proxy(request: NextRequest) {
   // Bearer-only Media routes verify the original credential without cookie substitution.
   if (
     request.nextUrl.pathname === "/api/media/native-v2" ||
+    request.nextUrl.pathname === "/api/media/owner-preview" ||
     request.nextUrl.pathname === "/api/media/observation-list" ||
     request.nextUrl.pathname === "/api/media/original-custody" ||
     /^\/api\/media\/[^/]+\/(delivery|thumbnail)$/.test(request.nextUrl.pathname)

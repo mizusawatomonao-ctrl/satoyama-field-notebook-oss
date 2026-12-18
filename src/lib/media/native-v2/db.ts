@@ -203,7 +203,16 @@ export function createUploadDb(config: ClientConfig, historicalOnly = false) {
     preview(
       i: UploadIdentity,
       observationId: string,
-      action: "list" | "read" | "release" | "authorize" | "prepare" | "inspect" | "finish",
+      action:
+        | "list"
+        | "read"
+        | "release"
+        | "authorize"
+        | "prepare"
+        | "inspect"
+        | "finish"
+        | "grant"
+        | "confirm",
       data: unknown,
       signal: AbortSignal,
     ): Promise<unknown> {

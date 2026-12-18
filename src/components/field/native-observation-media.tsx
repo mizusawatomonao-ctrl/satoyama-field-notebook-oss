@@ -47,6 +47,7 @@ type Props = {
   showThumbnails?: boolean;
   photoDeleteEnabled?: boolean;
   retiredAttachmentDeleteEnabled?: boolean;
+  previewDisposalSurvey?: string;
   generateThumbnail?: boolean;
   ownerMedia?: { account: string; survey: string };
 };
@@ -85,6 +86,7 @@ function BoundMedia({
   photoDeleteEnabled = false,
   generateThumbnail = false,
   retiredAttachmentDeleteEnabled = false,
+  previewDisposalSurvey,
   namespace: initialNamespace,
   active,
   ownerMedia,
@@ -335,7 +337,14 @@ function BoundMedia({
   return (
     <section className="space-y-4" data-testid="native-observation-media">
       {ownerPreviewEnabled() && (
-        <OwnerPreviews observation={observationId} images={showThumbnails} revision={revision} />
+        <OwnerPreviews
+          observation={observationId}
+          images={showThumbnails}
+          revision={revision}
+          disposal={
+            previewDisposalSurvey ? { surveyId: previewDisposalSurvey, timeZone } : undefined
+          }
+        />
       )}
       {ownerMedia && deliveryEnabled ? (
         <OwnerObservationGallery
