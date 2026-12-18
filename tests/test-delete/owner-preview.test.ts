@@ -1,94 +1,470 @@
-import { randomBytes, randomUUID } from "node:crypto";
-import { afterAll, expect, it } from "vitest";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { afterAll, expect, it, vi } from "vitest";
+import { Client, Pool, type PoolClient } from "pg";
+import { DATABASE_URL, RLS_TEST_MODE } from "../rls/config";
+import { createMediaDisposalServer } from "../../src/lib/test-delete/media-disposal-server";
+import { createTestDeleteDb, TestDeleteRejected } from "../../src/lib/test-delete/server";
+vi.mock("server-only", () => ({}));
 import { admin, closeDb } from "../fixtures/m4-delivery";
 import { finalizationFixture, evidence, reserveSql, inspectSql } from "../fixtures/r3-finalization";
 import { originalBytes, originalDigest } from "../fixtures/r3-upload";
 
 afterAll(closeDb);
+
+// Commit into an isolated copy of the disposable shim. The app gets only
+// the dedicated login. No credentials or connection state from setup cross over.
+it.runIf(RLS_TEST_MODE === "shim").each([
+  { singles: 0, interrupt: false },
+  { singles: 0, interrupt: true },
+  { singles: 1, interrupt: false },
+  { singles: 2, interrupt: false },
+])(
+  "archives through fresh server logins after $singles single requests (interrupt=$interrupt)",
+  async ({ singles, interrupt }) => {
+    const url = new URL(DATABASE_URL);
+    const template = url.pathname.slice(1);
+    if (!/^[a-zA-Z0-9_]+_test$/.test(template)) throw new Error("disposable shim required");
+    const name = "preview_" + randomUUID().replaceAll("-", "");
+    const password = randomUUID();
+    await admin.query(`create database ${name} template "${template}"`);
+    url.pathname = "/" + name;
+    const pool = new Pool({ connectionString: url.href });
+    try {
+      const setup = async () => {
+        const db = await pool.connect();
+        try {
+          await db.query("begin");
+          const { f, session, observation, attached, drain } = await previewFixture(db);
+          await db.query(
+            `create role ${name} login noinherit password '${password}'; grant test_delete_server to ${name}`,
+          );
+          const types = ["owner_preview_only"];
+          const {
+            rows: [{ generation }],
+          } = await db.query(
+            "select private.disposal_configure(generation,$1,$2)::text generation from private.disposal_authority",
+            [types, name],
+          );
+          await drain();
+          if (singles === 2) {
+            // Model the ended v2 projection for the all-prior case.
+            await db.query("set local session_replication_role='replica'");
+            await db.query("update public.surveys set ended_at=now() where id=$1", [f.survey]);
+            await db.query("set local session_replication_role='origin'");
+            await db.query("savepoint ordinary_edit");
+            await expect(
+              db.query("update public.observations set notes='edit' where id=$1", [observation]),
+            ).rejects.toMatchObject({ code: "42501", message: "session_contributor_required" });
+            await db.query("rollback to ordinary_edit");
+          }
+          await db.query("commit");
+          return {
+            identity: { ...f.actor, authSessionId: session },
+            observation,
+            attached,
+            survey: f.survey,
+            disposalConfig: { version: 1, generation, types },
+          };
+        } finally {
+          db.release(true);
+        }
+      };
+      const { identity, observation, attached, disposalConfig, survey } = await setup();
+      url.username = name;
+      url.password = password;
+      url.search = "";
+      const config = { connectionString: url.href };
+      const probe = new Client(config);
+      await probe.connect();
+      try {
+        expect(
+          (
+            await probe.query(
+              "select session_user, current_setting('request.jwt.claims',true) claims, current_setting('session_replication_role') replication",
+            )
+          ).rows[0],
+        ).toEqual({ session_user: name, claims: null, replication: "origin" });
+      } finally {
+        await probe.end();
+      }
+      const server = createTestDeleteDb(config);
+      const admission = { allowOwner: true, disposalConfig };
+      await server.candidate(identity, observation, true);
+      expect(await server.candidate(identity, observation, undefined)).toMatchObject({
+        marked: true,
+      });
+      const list = () =>
+        server.bundleUi(identity, "list", null, null, {
+          ...admission,
+          displayVersion: 1,
+          protocolVersion: 2,
+        });
+      expect((await list()).items).toMatchObject([{ observationId: observation, eligible: true }]);
+      const snapshot = async () =>
+        (
+          await pool.query(
+            `select archived_at,notes,
+      (select count(*)::int from private.test_delete_scopes where review_observation_id=$1) scopes,
+      (select count(*)::int from private.test_delete_jobs where observation_id=$1) jobs,
+      (select count(*)::int from private.test_delete_candidates where observation_id=$1) candidates,
+      (select count(*)::int from private.test_delete_tombstones where auth_subject=$2) tombstones,
+      (select count(*)::int from private.media_disposal_claims where session_id=$3) claims,
+      (select count(*)::int from private.owner_preview_sources join private.owner_preview_receipts
+        using(media_id,operation_id,storage_path) where observation_id=$1) receipts
+      from public.observations where id=$1`,
+            [observation, identity.subject, identity.authSessionId],
+          )
+        ).rows[0];
+      const initial = await snapshot();
+      expect(initial).toMatchObject({
+        archived_at: null,
+        notes: "body retained by A",
+        scopes: 0,
+        jobs: 0,
+        candidates: 1,
+        tombstones: 0,
+        claims: 0,
+        receipts: 2,
+      });
+      if (interrupt) {
+        const request = randomUUID();
+        const preview = (actor = identity, options = admission) =>
+          server.mediaDisposalUi(actor, "preview", observation, null, request, options);
+        const { manifest } = await preview();
+        const confirm = () =>
+          server.mediaDisposalUi(identity, "confirm", observation, null, request, {
+            ...admission,
+            manifest,
+            confirmed: true,
+            confirmationVersion: 3,
+            expiresMs: Date.now() + 20000,
+          });
+        await expect(preview({ ...identity, subject: randomUUID() })).rejects.toBeInstanceOf(
+          TestDeleteRejected,
+        );
+        const binding = JSON.parse(identity.binding);
+        binding[1] = randomUUID();
+        await expect(
+          preview({ ...identity, binding: JSON.stringify(binding) }),
+        ).rejects.toBeInstanceOf(TestDeleteRejected);
+        await expect(preview(identity, { ...admission, allowOwner: false })).rejects.toBeInstanceOf(
+          TestDeleteRejected,
+        );
+        await expect(
+          preview(identity, {
+            ...admission,
+            disposalConfig: { ...disposalConfig, generation: "0" },
+          }),
+        ).rejects.toBeInstanceOf(TestDeleteRejected);
+        await pool.query("update auth.sessions set not_after=now() where id=$1", [
+          identity.authSessionId,
+        ]);
+        await expect(confirm()).rejects.toBeInstanceOf(TestDeleteRejected);
+        await pool.query("update auth.sessions set not_after=null where id=$1", [
+          identity.authSessionId,
+        ]);
+        await pool.query("update auth.users set banned_until=now()+interval '1 hour' where id=$1", [
+          identity.subject,
+        ]);
+        await expect(confirm()).rejects.toBeInstanceOf(TestDeleteRejected);
+        await pool.query("update auth.users set banned_until=null where id=$1", [identity.subject]);
+        // Introduce a body change after the disposal guard and before the
+        // authorization trigger. The whole transaction must roll back.
+        await pool.query(`create function private.alter_body() returns trigger language plpgsql as $$
+        begin new.notes := 'unexpected'; return new; end $$;
+        create trigger observations_009_test_body before update of archived_at on public.observations
+          for each row execute function private.alter_body()`);
+        await expect(confirm()).rejects.toBeInstanceOf(TestDeleteRejected);
+        expect(await snapshot()).toEqual(initial);
+        await pool.query("drop trigger observations_009_test_body on public.observations");
+      }
+      const expireSession = () =>
+        pool.query("update auth.sessions set not_after=now() where id=$1", [
+          identity.authSessionId,
+        ]);
+      const removed = mockPreviewStorage(
+        pool,
+        attached.map((a) => a.path),
+        interrupt ? expireSession : undefined,
+      );
+      const execute = createMediaDisposalServer(
+        {
+          TEST_DELETE_DATABASE_URL: url.href,
+          TEST_DELETE_OWNER_OBSERVATION_ADMISSION_ENABLED: "true",
+          TEST_DELETE_DISPOSAL_AUTHORITY: JSON.stringify(disposalConfig),
+          NEXT_PUBLIC_SUPABASE_URL: "http://127.0.0.1",
+          NATIVE_MEDIA_UPLOAD_STORAGE_KEY: "synthetic",
+        },
+        server,
+      );
+      const run = (input: Parameters<typeof execute>[0]) =>
+        execute(input, identity, AbortSignal.timeout(30000), async () => identity, true);
+      const completed = [];
+      for (const mediaId of [
+        ...attached.slice(0, singles).map((a) => a.receipt.mediaId),
+        undefined,
+      ]) {
+        const target = {
+          observationId: observation,
+          requestId: randomUUID(),
+          ...(mediaId && { mediaId }),
+        };
+        const preview = await run({ action: "preview", ...target });
+        if (preview?.status !== "preview") throw new Error("expected preview");
+        expect(preview.summary.disposal).toMatchObject({
+          previewOnly: true,
+          wholeObservation: !mediaId,
+          displays: mediaId ? 1 : 2 - singles,
+        });
+        const confirm = {
+          ...target,
+          action: "confirm",
+          token: preview.token,
+          confirmed: true,
+          confirmationVersion: 3,
+        } as const;
+        if (interrupt) {
+          // Lose the session after the first DELETE. Do not advance the
+          // next key or archive until the original request is authorized again.
+          await expect(run(confirm)).rejects.toBeInstanceOf(TestDeleteRejected);
+          expect(removed).toHaveLength(1);
+          expect(await snapshot()).toMatchObject({
+            archived_at: null,
+            notes: initial.notes,
+            candidates: 1,
+            claims: 1,
+          });
+          await pool.query("update auth.sessions set not_after=null where id=$1", [
+            identity.authSessionId,
+          ]);
+          await pool.query(
+            "select private.disposal_configure(generation,'{}',null) from private.disposal_authority",
+          );
+        }
+        expect(await run(confirm)).toMatchObject({
+          status: "done",
+          requestId: target.requestId,
+          previewOnly: true,
+        });
+        const inspect = () =>
+          server.mediaDisposalUi(
+            identity,
+            "inspect",
+            observation,
+            mediaId ?? null,
+            target.requestId,
+          );
+        const job = await inspect();
+        await expect(
+          server.mediaDisposalUi(
+            identity,
+            "inspect",
+            randomUUID(),
+            mediaId ?? null,
+            target.requestId,
+          ),
+        ).rejects.toBeInstanceOf(TestDeleteRejected);
+        expect(job).toMatchObject({
+          state: "done",
+          requestId: target.requestId,
+          jobId: expect.any(String),
+        });
+        completed.push({ inspect, job, confirm });
+        if (mediaId)
+          expect(await snapshot()).toMatchObject({
+            archived_at: null,
+            candidates: 1,
+            notes: initial.notes,
+          });
+      }
+      const final = await snapshot();
+      expect(final).toMatchObject({
+        archived_at: expect.any(Date),
+        notes: initial.notes,
+        candidates: 0,
+        receipts: 2,
+        claims: 2,
+        jobs: 3 + singles,
+      });
+      const history = await list();
+      expect(history.items).toEqual([]);
+      expect(history.jobs).toEqual(
+        expect.arrayContaining(
+          completed.map(({ confirm }) => expect.objectContaining({ requestId: confirm.requestId })),
+        ),
+      );
+      for (const { inspect, job, confirm } of completed) {
+        expect(await inspect()).toMatchObject({
+          state: "done",
+          jobId: job.jobId,
+          requestId: confirm.requestId,
+        });
+        expect(await run(confirm)).toMatchObject({ status: "done", requestId: confirm.requestId });
+      }
+      expect(removed.sort()).toEqual(attached.map((a) => a.path).sort());
+      expect(await snapshot()).toEqual(final);
+      if (singles === 0) await expireSession();
+      else {
+        const membership = await pool.connect();
+        try {
+          await membership.query("begin; set local session_replication_role='replica'");
+          await membership.query(
+            singles === 1
+              ? "update public.session_memberships set role='viewer' where survey_id=$1"
+              : "delete from public.session_memberships where survey_id=$1",
+            [survey],
+          );
+          await membership.query("commit");
+        } finally {
+          membership.release(true);
+        }
+      }
+      await expect(completed[0].inspect()).rejects.toBeInstanceOf(TestDeleteRejected);
+    } finally {
+      vi.restoreAllMocks();
+      await pool.end();
+      await admin.query(`drop database ${name}`);
+      await admin.query(`drop role if exists ${name}`);
+    }
+  },
+);
+
+const displayBytes = new Uint8Array(66);
+// Only Storage HTTP is synthetic. The shim blocks direct catalogue deletes,
+// so model the external removal on a separate fixture connection.
+function mockPreviewStorage(pool: Pool, paths: string[], afterFirst?: () => Promise<unknown>) {
+  const removed: string[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const deleting = init?.method === "DELETE";
+    const path = paths.find(
+      (p) =>
+        String(input) ===
+        `http://127.0.0.1/storage/v1/object/${deleting ? "" : "authenticated/"}v2-previews/${p}`,
+    );
+    if (!path) throw new Error("unexpected Storage target");
+    if (deleting) {
+      removed.push(path);
+      const db = await pool.connect();
+      try {
+        await db.query("begin; set local session_replication_role='replica'");
+        const result = await db.query(
+          "delete from storage.objects where bucket_id='v2-previews' and name=$1",
+          [path],
+        );
+        if (result.rowCount !== 1) throw new Error("unexpected catalogue state");
+        await db.query("commit");
+      } finally {
+        db.release(true);
+      }
+      if (removed.length === 1) await afterFirst?.();
+      return new Response(null, { status: 200 });
+    }
+    return removed.includes(path)
+      ? Response.json({ statusCode: "404", code: "NoSuchKey" }, { status: 404 })
+      : new Response(displayBytes, {
+          headers: { "content-type": "image/webp", "content-length": "66" },
+        });
+  });
+  return removed;
+}
+
+async function previewFixture(db: PoolClient) {
+  const f = await finalizationFixture(db);
+  const session = randomUUID();
+  const observation = randomUUID();
+  const actor = f.actors.creator.participant;
+  await db.query("reset role");
+  await db.query("set local session_replication_role='replica'");
+  await db.query(
+    "delete from public.session_memberships where survey_id=$1 and participant_id<>$2",
+    [f.survey, actor],
+  );
+  await db.query(
+    `insert into public.observations(id,observer_id,owner_id,creator_participant_id,survey_id,client_sync_id,notes)
+       values ($1,$2,$2,$3,$4,$5,'body retained by A')`,
+    [observation, f.actor.subject, actor, f.survey, randomUUID()],
+  );
+  await db.query(
+    `insert into private.official_survey_create_operations(creator_participant_id,operation_id,survey_id,
+        program_id,site_id,requested_start_mode,effective_started_at,effective_time_zone,created_at)
+       values ($1,$2,$3,$4,$5,'server_time',now(),'Asia/Tokyo',now())`,
+    [actor, randomUUID(), f.survey, f.program, f.site],
+  );
+  await db.query("set local session_replication_role='origin'");
+  await db.query("insert into auth.sessions(id,user_id) values ($1,$2)", [
+    session,
+    f.actor.subject,
+  ]);
+  await db.query("select private.test_delete_manage_owner_account($1,$2,true)", [
+    f.actor.subject,
+    actor,
+  ]);
+  await db.query("update private.native_media_admission set mode='preview_only'");
+  const identity = [...evidence(f.actor), session];
+  const upload = async (action: string, intent: unknown) =>
+    (
+      await db.query("select private.owner_preview_operation($1,$2,$3,$4,$5,$6,$7) result", [
+        ...identity,
+        observation,
+        action,
+        intent,
+      ])
+    ).rows[0].result;
+  const attached: { receipt: { mediaId: string; operationId: string }; path: string }[] = [];
+  for (const sourceMime of ["image/png", "video/mp4"]) {
+    const legacy = sourceMime === "image/png";
+    if (!legacy) await db.query("update private.owner_preview_generation set generation=2");
+    const intent = {
+      mediaId: randomUUID(),
+      operationId: randomUUID(),
+      sourceId: randomUUID(),
+      sourceSize: 100,
+      sourceMime,
+      sourceSha: "ab".repeat(32),
+      profile: sourceMime === "image/png" ? "photo-webp-v1" : "poster-webp-v1",
+      size: 66,
+      width: 8,
+      height: 6,
+      sha256: createHash("sha256").update(displayBytes).digest("hex"),
+      sendTicket: randomBytes(32).toString("hex"),
+    };
+    const { path } = await upload(legacy ? "prepare" : "grant", intent);
+    const object = randomUUID();
+    await db.query(
+      `insert into storage.objects(id,bucket_id,name,version,metadata,user_metadata)
+         values ($1,'v2-previews',$2,$3,$4,$5)`,
+      [
+        object,
+        path,
+        randomUUID(),
+        { size: 66, mimetype: "image/webp" },
+        legacy ? null : { ownerPreviewSend: intent.sendTicket },
+      ],
+    );
+    const { receipt } = await upload(legacy ? "finish" : "confirm", {
+      ...intent,
+      storageObjectId: object,
+      storageKey: "v2-previews/" + path,
+    });
+    attached.push({ receipt, path });
+  }
+  const drain = () =>
+    db.query(
+      `insert into private.media_disposal_drain_receipts(bucket,path,catalog_identity,operation_id,
+       after_attempt,verified_at,valid_until,evidence_reference)
+       values('v2-previews',$1,private.media_disposal_catalog('v2-previews',$1),$2,0,
+       clock_timestamp(),clock_timestamp()+interval '1 minute','synthetic verified legacy receipt')`,
+      [attached[0].path, attached[0].receipt.operationId],
+    );
+  return { f, observation, actor, identity, upload, attached, session, drain };
+}
+
 it("fixes preview-only scope, keeps receipt evidence and archives only after all keys reconcile", async () => {
   const db = await admin.connect();
   const caller = "preview_cleanup_" + randomUUID().replaceAll("-", "");
   try {
     await db.query("begin");
-    const f = await finalizationFixture(db);
-    const session = randomUUID();
-    const observation = randomUUID();
-    const actor = f.actors.creator.participant;
-    await db.query("reset role");
-    await db.query("set local session_replication_role='replica'");
-    await db.query(
-      "delete from public.session_memberships where survey_id=$1 and participant_id<>$2",
-      [f.survey, actor],
-    );
-    await db.query(
-      `insert into public.observations(id,observer_id,owner_id,creator_participant_id,survey_id,client_sync_id,notes)
-       values ($1,$2,$2,$3,$4,$5,'body retained by A')`,
-      [observation, f.actor.subject, actor, f.survey, randomUUID()],
-    );
-    await db.query(
-      `insert into private.official_survey_create_operations(creator_participant_id,operation_id,survey_id,
-        program_id,site_id,requested_start_mode,effective_started_at,effective_time_zone,created_at)
-       values ($1,$2,$3,$4,$5,'server_time',now(),'Asia/Tokyo',now())`,
-      [actor, randomUUID(), f.survey, f.program, f.site],
-    );
-    await db.query("set local session_replication_role='origin'");
-    await db.query("insert into auth.sessions(id,user_id) values ($1,$2)", [
-      session,
-      f.actor.subject,
-    ]);
-    await db.query("select private.test_delete_manage_owner_account($1,$2,true)", [
-      f.actor.subject,
-      actor,
-    ]);
-    await db.query("update private.native_media_admission set mode='preview_only'");
-    const identity = [...evidence(f.actor), session];
-    const upload = async (action: string, intent: unknown) =>
-      (
-        await db.query("select private.owner_preview_operation($1,$2,$3,$4,$5,$6,$7) result", [
-          ...identity,
-          observation,
-          action,
-          intent,
-        ])
-      ).rows[0].result;
-    const attached: { receipt: { mediaId: string; operationId: string }; path: string }[] = [];
-    for (const sourceMime of ["image/png", "video/mp4"]) {
-      const legacy = sourceMime === "image/png";
-      if (!legacy) await db.query("update private.owner_preview_generation set generation=2");
-      const intent = {
-        mediaId: randomUUID(),
-        operationId: randomUUID(),
-        sourceId: randomUUID(),
-        sourceSize: 100,
-        sourceMime,
-        sourceSha: "ab".repeat(32),
-        profile: sourceMime === "image/png" ? "photo-webp-v1" : "poster-webp-v1",
-        size: 66,
-        width: 8,
-        height: 6,
-        sha256: "cd".repeat(32),
-        sendTicket: randomBytes(32).toString("hex"),
-      };
-      const { path } = await upload(legacy ? "prepare" : "grant", intent);
-      const object = randomUUID();
-      await db.query(
-        `insert into storage.objects(id,bucket_id,name,version,metadata,user_metadata)
-         values ($1,'v2-previews',$2,$3,$4,$5)`,
-        [
-          object,
-          path,
-          randomUUID(),
-          { size: 66, mimetype: "image/webp" },
-          legacy ? null : { ownerPreviewSend: intent.sendTicket },
-        ],
-      );
-      const { receipt } = await upload(legacy ? "finish" : "confirm", {
-        ...intent,
-        storageObjectId: object,
-        storageKey: "v2-previews/" + path,
-      });
-      attached.push({ receipt, path });
-    }
+    const { f, observation, actor, identity, upload, attached, drain } = await previewFixture(db);
     await db.query(`create role ${caller} login noinherit; grant test_delete_server to ${caller}`);
     const types = ["owner_preview_only"];
     const configure = async (types: string[]) => {
@@ -172,13 +548,7 @@ it("fixes preview-only scope, keeps receipt evidence and archives only after all
       ui("preview", attached[0].receipt.mediaId, randomUUID(), admission),
     ).rejects.toThrow("disposal_unavailable");
     await db.query("rollback to savepoint missing_drain");
-    await db.query(
-      `insert into private.media_disposal_drain_receipts(bucket,path,catalog_identity,operation_id,
-       after_attempt,verified_at,valid_until,evidence_reference)
-       values('v2-previews',$1,private.media_disposal_catalog('v2-previews',$1),$2,0,
-       clock_timestamp(),clock_timestamp()+interval '1 minute','synthetic verified legacy receipt')`,
-      [attached[0].path, attached[0].receipt.operationId],
-    );
+    await drain();
     expect((await list(admission)).items).toMatchObject([
       { observationId: observation, eligible: true, mediaCounts: { photos: 1, videos: 1 } },
     ]);

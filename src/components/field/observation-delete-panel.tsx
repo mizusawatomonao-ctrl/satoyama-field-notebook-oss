@@ -14,6 +14,7 @@ import {
 } from "@/lib/test-delete/browser";
 import type { DeleteOutput } from "@/lib/test-delete/contract";
 import { formatInstant } from "@/lib/time/zoned";
+import { previewOnlyCompletion } from "./preview-only-completion";
 
 type Target = {
   observationId: string;
@@ -236,9 +237,7 @@ function DeletePanel({
   const extendedConsent = state.kind === "preview" && (state.value.confirmationVersion ?? 1) >= 2;
   const completion =
     state.kind === "done" && state.previewOnly
-      ? mediaId
-        ? "対象の表示用画像を整理しました。観察本文・ほかの添付・来歴・受領記録は残っています。"
-        : "対象の写真プレビュー・動画ポスターを整理し、観察を通常の一覧から外しました。本文・来歴・受領記録は残っています。"
+      ? previewOnlyCompletion(mediaId)
       : "削除が完了しました。";
 
   async function stopDisposal() {
