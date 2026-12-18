@@ -8,6 +8,7 @@ import type { CustodyJournal } from "@/lib/custody/types";
 import type { DraftCommit } from "@/lib/local-drafts/types";
 import { parseLocalOriginalId } from "@/lib/original-vault/vault";
 import {
+  closeQueueDatabasesForTests,
   getQueueDb,
   namespacedRecordId,
   type MediaPayload,
@@ -55,9 +56,11 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.resetAllMocks();
-  await db().transaction("rw", db().tables, async () => {
-    for (const table of db().tables) await table.clear();
-  });
+  // Reset the disposable IndexedDB fixture between tests. The v8 cleanup
+  // fence deliberately prevents clearing the terminal store through Dexie.
+  const name = db().name;
+  closeQueueDatabasesForTests();
+  await Dexie.delete(name);
 });
 
 async function family() {
