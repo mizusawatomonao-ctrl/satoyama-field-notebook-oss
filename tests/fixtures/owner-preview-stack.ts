@@ -29,6 +29,7 @@ async function checkScopedPreviewDisposal(
   headers: Record<string, string>,
   target: { mediaId: string; path: string },
   originalMedia: string,
+  wholeObservation: string,
 ) {
   const role = "a_disposal_" + randomUUID().replaceAll("-", "");
   const password = randomUUID();
@@ -36,6 +37,7 @@ async function checkScopedPreviewDisposal(
   location.username = role;
   location.password = password;
   const owner = f.actors.creator;
+  const observations = [f.observation, wholeObservation];
   const connection = await admin.connect();
   let generation: string | undefined;
   try {
@@ -85,7 +87,10 @@ async function checkScopedPreviewDisposal(
       createTestDeleteDb(config),
     );
     const request = () =>
-      new Request("http://localhost/api/test-delete", { method: "POST", headers });
+      new Request("http://localhost/api/test-delete", {
+        method: "POST",
+        headers: { ...headers, "x-sfn-cleanup-status-version": "2" },
+      });
     const choice = {
       requestId: randomUUID(),
       observationId: f.observation,
@@ -132,6 +137,47 @@ async function checkScopedPreviewDisposal(
         )
       ).rowCount,
     ).toBe(1);
+    // Both display keys must pass real Storage authorization and independent
+    // readback before the new server connection can commit the archive.
+    const whole = { observationId: wholeObservation, requestId: randomUUID() };
+    const preview = await server(request(), { action: "preview", ...whole });
+    if (preview.status !== "preview") throw new Error("whole preview unavailable");
+    expect(preview.summary.disposal).toMatchObject({
+      previewOnly: true,
+      wholeObservation: true,
+      displays: 2,
+      originals: 0,
+    });
+    expect(
+      await server(request(), {
+        action: "confirm",
+        ...whole,
+        token: preview.token,
+        confirmationVersion: 3,
+        confirmed: true,
+      }),
+    ).toMatchObject({ status: "done", requestId: whole.requestId, previewOnly: true });
+    expect(await server(request(), { action: "inspect", ...whole })).toMatchObject({
+      status: "done",
+      requestId: whole.requestId,
+      previewOnly: true,
+    });
+    const retained = await admin.query(
+      `select o.notes, o.archived_at, count(*)::int receipts,
+              bool_and(private.media_disposal_catalog('v2-previews',s.storage_path) is null) absent
+       from public.observations o join private.owner_preview_sources s on s.observation_id=o.id
+       join private.owner_preview_receipts r using(media_id,operation_id,storage_path)
+       where o.id=$1 group by o.id`,
+      [wholeObservation],
+    );
+    expect(retained.rows).toEqual([
+      {
+        notes: "whole preview retained",
+        archived_at: expect.any(Date),
+        receipts: 2,
+        absent: true,
+      },
+    ]);
   } finally {
     await connection.query("rollback");
     if (generation) {
@@ -140,19 +186,19 @@ async function checkScopedPreviewDisposal(
       for (const relation of ["media_disposal_claims", "media_disposal_tombstones"]) {
         await connection.query(
           `delete from private.${relation} where job_id in
-          (select id from private.test_delete_jobs where observation_id=$1)`,
-          [f.observation],
+          (select id from private.test_delete_jobs where observation_id=any($1))`,
+          [observations],
         );
       }
-      await connection.query("delete from private.test_delete_jobs where observation_id=$1", [
-        f.observation,
+      await connection.query("delete from private.test_delete_jobs where observation_id=any($1)", [
+        observations,
       ]);
       await connection.query("delete from private.test_delete_tombstones where auth_subject=$1", [
         owner.id,
       ]);
       await connection.query(
-        "delete from private.test_delete_scopes where review_observation_id=$1",
-        [f.observation],
+        "delete from private.test_delete_scopes where review_observation_id=any($1)",
+        [observations],
       );
       await connection.query(
         "delete from private.test_delete_owner_accounts where auth_subject=$1",
@@ -193,6 +239,7 @@ export async function checkOwnerPreviewStack(
     unregisteredKey = media + "/" + randomUUID() + ".webp";
   const previewBucket = server.storage.from("v2-previews");
   const currentUploads: { mediaId: string; path: string }[] = [];
+  const wholeObservation = randomUUID();
   const closed = await admin.query(
     "update private.native_media_admission set mode='preview_only' where mode='accept_original'",
   );
@@ -558,7 +605,63 @@ export async function checkOwnerPreviewStack(
       }
     }
     expect(disposalTarget).toBeDefined();
-    await checkScopedPreviewDisposal(f, headers, disposalTarget!, original.mediaId);
+    // Keep the original mixed observation for the single-target regression.
+    // The second observation has only fully acknowledged generation-2 uploads.
+    const setup = await admin.connect();
+    try {
+      await setup.query("begin; set local session_replication_role='replica'");
+      await setup.query(
+        `insert into public.observations(id,observer_id,owner_id,creator_participant_id,survey_id,client_sync_id,notes)
+         values ($1,$2,$2,$3,$4,$5,'whole preview retained')`,
+        [
+          wholeObservation,
+          f.actors.creator.id,
+          f.actors.creator.participant,
+          f.survey,
+          randomUUID(),
+        ],
+      );
+      await setup.query("commit");
+    } finally {
+      setup.release(true);
+    }
+    for (const sourceMime of ["image/png", "video/mp4"]) {
+      const next = {
+        ...intent,
+        observationId: wholeObservation,
+        mediaId: randomUUID(),
+        operationId: randomUUID(),
+        sourceId: randomUUID(),
+        sourceMime,
+        profile: sourceMime === "video/mp4" ? "poster-webp-v1" : "photo-webp-v1",
+        size: frame.length,
+        sha256: createHash("sha256").update(frame).digest("hex"),
+      };
+      currentUploads.push({
+        mediaId: next.mediaId,
+        path: next.mediaId + "/" + next.operationId + ".webp",
+      });
+      const response = await POST(
+        new Request("http://localhost/api/media/owner-preview?observation=" + wholeObservation, {
+          method: "POST",
+          headers: {
+            ...headers,
+            "Content-Type": "image/webp",
+            "x-preview-intent": JSON.stringify(next),
+          },
+          body: new Uint8Array(frame),
+        }),
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ mediaId: next.mediaId, profile: next.profile });
+    }
+    await checkScopedPreviewDisposal(
+      f,
+      headers,
+      disposalTarget!,
+      original.mediaId,
+      wholeObservation,
+    );
     expect((await read(headers)).status).toBe(200);
   } finally {
     vi.stubEnv("OWNER_PREVIEW_UPLOAD_STORAGE_TOKEN", undefined);

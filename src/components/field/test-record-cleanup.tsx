@@ -22,6 +22,7 @@ import type {
   DeleteSummary,
 } from "@/lib/test-delete/contract";
 import { buttonClass, secondaryButtonClass } from "@/components/ui";
+import { previewOnlyCompletion } from "./preview-only-completion";
 
 const labels = {
   done: "完了",
@@ -40,8 +41,6 @@ const holdReasons = {
 const identityUnavailable =
   "本人の確認が必要です。現在の本人認可を確認できません。ログインと通信状態を確認してください。";
 const previewOnlyRemoval = "観察を通常の一覧から外します。本文・来歴・受領記録は残ります。";
-const previewOnlyFinished =
-  "対象の写真プレビュー・動画ポスターを整理し、観察を通常の一覧から外しました。本文・来歴・受領記録は残っています。";
 function observedAt(value: string | null) {
   return value
     ? new Intl.DateTimeFormat("ja-JP", {
@@ -77,7 +76,7 @@ function ObservationDetailLink({ item }: { item: CleanupItem }) {
   );
 }
 
-function CleanupJobStatus({ job, history = false }: { job: DeleteJob; history?: boolean }) {
+export function CleanupJobStatus({ job, history = false }: { job: DeleteJob; history?: boolean }) {
   return (
     <>
       <p>
@@ -88,11 +87,7 @@ function CleanupJobStatus({ job, history = false }: { job: DeleteJob; history?: 
           : ""}
       </p>
       {job.status === "done" && job.previewOnly ? (
-        <p>
-          {job.mediaId
-            ? "対象の表示用画像を整理しました。観察本文・ほかの添付・来歴・受領記録は残っています。"
-            : previewOnlyFinished}
-        </p>
+        <p>{previewOnlyCompletion(job.mediaId)}</p>
       ) : null}
       {job.status === "done" && job.checkedAt ? (
         history ? null : (
@@ -345,7 +340,7 @@ function CleanupBody({
             status !== "done"
               ? labels[status]
               : target.disposal?.previewOnly
-                ? previewOnlyFinished
+                ? previewOnlyCompletion()
                 : "観察本文と対象の添付・修正履歴を削除しました。",
         });
       }

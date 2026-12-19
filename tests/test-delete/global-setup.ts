@@ -3,6 +3,50 @@ import { Client } from "pg";
 import setupRls from "../rls/global-setup";
 import { DATABASE_URL, RLS_TEST_MODE } from "../rls/config";
 
+// Raw SQL fixtures have no migration ledger. 0023 and the archive migration
+// define the same signature, so compare the complete dollar-quoted bodies.
+function observationGuardBody(sql: string) {
+  const matches = [
+    ...sql
+      .replaceAll("\r\n", "\n")
+      .matchAll(
+        /create or replace function private\.guard_observation_mutation\(\)\s+returns trigger language plpgsql security definer set search_path = '' as \$\$([\s\S]*?)\$\$;/g,
+      ),
+  ];
+  if (matches.length !== 1) throw new Error("Expected one observation guard in the migration");
+  return matches[0][1];
+}
+
+async function ensureArchiveAuthorization(db: Client) {
+  const migration = await readFile(
+    "supabase/migrations/20261218142958_owner_preview_archive_authorization.sql",
+    "utf8",
+  );
+  const expected = observationGuardBody(migration);
+  const installed = async () => {
+    const { rows } = await db.query<{ prosrc: string }>(
+      `select p.prosrc from pg_proc p join pg_language l on l.oid = p.prolang
+       where p.oid = to_regprocedure('private.guard_observation_mutation()')
+         and p.prorettype = 'trigger'::regtype and l.lanname = 'plpgsql'
+         and p.provolatile = 'v' and not p.proisstrict and p.prosecdef
+         and p.proconfig = array['search_path=""']::text[]`,
+    );
+    return rows[0]?.prosrc.replaceAll("\r\n", "\n");
+  };
+  const current = await installed();
+  if (current === expected) return;
+  const previous = observationGuardBody(
+    await readFile("supabase/migrations/0023_v1_observation_survey_correction.sql", "utf8"),
+  );
+  if (current !== previous)
+    throw new Error(
+      "Missing or unexpected private.guard_observation_mutation() before 20261218142958",
+    );
+  await db.query(migration);
+  if ((await installed()) !== expected)
+    throw new Error("20261218142958 did not install the expected observation guard");
+}
+
 export default async function setup() {
   if (!/^(localhost|127\.0\.0\.1)$/.test(new URL(DATABASE_URL).hostname))
     throw new Error("test-delete tests require a disposable loopback database");
@@ -257,10 +301,12 @@ export default async function setup() {
           "select to_regprocedure('private.owner_preview_disposal_archived_history(private.test_delete_jobs)') t",
         )
       ).rows[0].t
-    )
+    ) {
       await db.query(
         await readFile("supabase/migrations/20261218091602_hold_01_03_disposal.sql", "utf8"),
       );
+    }
+    await ensureArchiveAuthorization(db);
   } finally {
     await db.end();
   }
