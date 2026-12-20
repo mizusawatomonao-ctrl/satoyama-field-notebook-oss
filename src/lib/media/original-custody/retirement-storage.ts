@@ -3,7 +3,7 @@ import { createClient } from "@supabase/supabase-js";
 import sharp from "sharp";
 import { z } from "zod";
 import { IMAGE_DERIVATIVE_PROFILES } from "../image-derivatives";
-import { hashBytes, safeWebp } from "./browser";
+import { hashBytes, safeWebp } from "./media-verification";
 import { derivativeKind, sha256 } from "./contract";
 
 export const disposalStorageLocator = z.object({
