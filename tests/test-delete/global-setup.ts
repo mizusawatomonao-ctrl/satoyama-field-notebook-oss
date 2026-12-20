@@ -307,23 +307,20 @@ export default async function setup() {
       );
     }
     await ensureArchiveAuthorization(db);
-    // The staged shim does not maintain the Supabase migration ledger.
-    if (RLS_TEST_MODE === "shim") {
-      await db.query(
-        await readFile(
-          "supabase/migrations/20261220003837_observation_cleanup_eligibility.sql",
-          "utf8",
-        ),
-      );
-    }
+    // Both staged backends need the final cleanup and search contracts.
     if (
-      RLS_TEST_MODE === "shim" &&
       !(
         await db.query(
           "select to_regprocedure('private.search_own_observations_without_attachments(uuid,timestamptz,jsonb,uuid,uuid,timestamptz,timestamptz,boolean,timestamptz,uuid)') t",
         )
       ).rows[0].t
     ) {
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261220003837_observation_cleanup_eligibility.sql",
+          "utf8",
+        ),
+      );
       await db.query(
         await readFile(
           "supabase/migrations/20261220041529_observation_attachment_search.sql",
