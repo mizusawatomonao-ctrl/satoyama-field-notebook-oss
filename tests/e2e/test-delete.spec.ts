@@ -786,7 +786,7 @@ test.describe("whole observation owner flow", () => {
       "observation_stop",
     ]);
   });
-  test("shows the authorized list during inspection, keeps other rows on a target hold and clears them on connection loss", async ({
+  test("recovers results independently of candidates and clears both on authorization loss", async ({
     page,
   }) => {
     const f = await seed(2);
@@ -805,19 +805,19 @@ test.describe("whole observation owner flow", () => {
     ).rows[0];
     let loseResponse = false;
     let loseStatusRead = false;
-    let unavailable = false;
+    let candidateNetworkFailure = false;
+    let revoked = false;
     let release!: () => void;
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
     await page.route("**/api/test-delete", async (route) => {
       const request = route.request().postDataJSON();
-      if (
-        unavailable &&
-        (request.action === "observation_inspect" ||
-          (request.action === "observation_list" && request.stream === "jobs"))
-      )
-        return route.abort("failed");
+      if (request.action === "observation_list") {
+        if (revoked) return route.fulfill({ status: 403, json: { status: "unavailable" } });
+        if (candidateNetworkFailure && request.stream === "observations")
+          return route.abort("failed");
+      }
       if (request.action !== "observation_inspect") return route.continue();
       if (request.statusOnly) {
         expect(request.requestId).toBe(requestId);
@@ -862,10 +862,17 @@ test.describe("whole observation owner flow", () => {
     await expect(page.getByText("削除を依頼した観察：確認が必要", { exact: true })).toBeVisible();
     await expect(page.getByText(/前回の照合で完了を確認済み/)).toBeVisible();
     await expect(other).toBeEnabled();
-    unavailable = true;
+    candidateNetworkFailure = true;
     await page.getByRole("button", { name: "一覧・依頼済みの状態を照合する" }).click();
-    await expect(page.getByRole("status")).toContainText("現在の本人認可を確認できません");
+    await expect(page.getByText(/候補一覧を取得できません/)).toBeVisible();
+    await expect(page.getByText("削除を依頼した観察：確認が必要", { exact: true })).toBeVisible();
     await expect(other).toHaveCount(0);
+
+    revoked = true;
+    await page.getByRole("button", { name: "一覧・依頼済みの状態を照合する" }).click();
+    await expect(
+      page.getByText("本人または端末の認可を確認できません。", { exact: true }),
+    ).toBeVisible();
     await expect(page.getByText(/削除を依頼した観察/)).toHaveCount(0);
   });
   test("one protected unregistered receipt is held while another observation remains deletable", async ({
@@ -2627,8 +2634,15 @@ test("photo confirmation discards its displayed proof when the current Auth sess
   }
 });
 
-async function seed(count = 2, legacy = true, { archiveFirst = false } = {}) {
-  const user = await createUser("delete-ui");
+async function seed(
+  count = 2,
+  legacy = true,
+  {
+    archiveFirst = false,
+    owner,
+  }: { archiveFirst?: boolean; owner?: Awaited<ReturnType<typeof createUser>> } = {},
+) {
+  const user = owner ?? (await createUser("delete-ui"));
   const db = await pool.connect();
   try {
     await db.query("begin");
@@ -2674,6 +2688,63 @@ async function seed(count = 2, legacy = true, { archiveFirst = false } = {}) {
     db.release();
   }
 }
+test("finds unmarked, unnamed observations in different ended surveys and restores a page", async ({
+  page,
+}) => {
+  const first = await seed(22, false);
+  const second = await seed(1, false, { owner: first.user });
+  const db = await pool.connect();
+  try {
+    await db.query("begin");
+    await db.query("set local session_replication_role='replica'");
+    await db.query("update public.surveys set ended_at=now() where id=any($1::uuid[])", [
+      [first.survey, second.survey],
+    ]);
+    await db.query(
+      `update public.observations set observed_at='2020-01-01T12:00:00Z',
+        current_vernacular_name=null, current_scientific_name=null, notes='記録 ' || id::text
+        where id=any($1::uuid[])`,
+      [[...first.ids, ...second.ids]],
+    );
+    await db.query("commit");
+  } finally {
+    await db.query("rollback");
+    db.release();
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  const images: string[] = [];
+  page.on("request", (request) => {
+    if (/\/api\/media\/[^/]+\/(?:thumbnail|delivery)/.test(request.url()))
+      images.push(request.url());
+  });
+  await login(page, first.user.email);
+  await page.getByRole("link", { name: "観察記録の整理" }).click();
+  const search = page.getByRole("region", { name: "自分の観察を探す" });
+  await search.getByLabel("観察日時の開始").fill("2019-01-01T00:00");
+  await search.getByLabel("観察日時の終了").fill("2021-01-01T00:00");
+  await search.getByRole("checkbox", { name: "名前未入力のみ" }).check();
+  await search.getByRole("button", { name: "検索する" }).click();
+  const links = search.getByRole("link", { name: "名前未入力の観察" });
+  await expect(links).toHaveCount(20);
+  const firstPage = await links.evaluateAll((items) =>
+    items.map((item) => item.getAttribute("href")),
+  );
+  await search.getByRole("button", { name: "次のページ" }).click();
+  await expect(links).toHaveCount(3);
+  const secondPage = await links.evaluateAll((items) =>
+    items.map((item) => item.getAttribute("href")),
+  );
+  expect([...firstPage, ...secondPage].sort()).toEqual(
+    [...first.ids, ...second.ids].map((id) => `/observations/${id}/edit`).sort(),
+  );
+  expect(images).toEqual([]);
+  await links.first().click();
+  await page.getByRole("link", { name: "自分の観察検索に戻る" }).click();
+  await expect(search.getByRole("checkbox", { name: "名前未入力のみ" })).toBeChecked();
+  await expect(links).toHaveCount(3);
+  expect(new URL(page.url()).search).toBe("");
+});
+
 test("real UI → Auth/binding → sealed preview → sequential DB jobs, with retained local files", async ({
   page,
 }) => {

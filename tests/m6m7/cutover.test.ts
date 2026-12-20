@@ -1064,6 +1064,20 @@ describe.skipIf(!runtime)("real local Auth/Storage -> selected Survey seal -> M7
         ).rows[0].payload;
       expect(await status(first.observationId)).toEqual({ state: "present" });
 
+      const mark = (marked: boolean) =>
+        run(auth(), { action: "candidate", observationId: first.observationId, marked });
+      const checkList = async (select: typeof run) => {
+        const list = await select(auth(), { action: "list", stream: "observations" });
+        expect(list.status).toBe("listed");
+        if (list.status !== "listed") throw new Error("migrated fixture list unavailable");
+        return list.items.find((item) => item.observationId === first.observationId);
+      };
+      expect(await mark(true)).toMatchObject({ status: "candidate", marked: true });
+      expect(await checkList(run)).toMatchObject({ marked: true, eligible: true });
+      expect(await mark(false)).toMatchObject({ status: "candidate", marked: false });
+      expect(await checkList(run)).toBeUndefined();
+      expect(await mark(true)).toMatchObject({ status: "candidate", marked: true });
+
       const preview = await run(auth(), check);
       expect(preview).toMatchObject({ status: "preview", confirmationVersion: 2 });
       if (preview.status !== "preview") throw new Error("migrated fixture preview unavailable");
@@ -1109,11 +1123,19 @@ describe.skipIf(!runtime)("real local Auth/Storage -> selected Survey seal -> M7
       await admin!.query("select private.disposal_configure(2,'{}',null)");
       expect((await run(auth(), { ...consent, token: fresh.token })).status).toBe("review_again");
       await admin!.query(
-        "select private.disposal_configure(3,array['migrated_empty_observation'],$1)",
+        "select private.disposal_configure(3,array['migrated_empty_observation','migrated_media'],$1)",
         [login],
       );
-      const configuration = { ...authority, generation: "4" };
+      const configuration = {
+        ...authority,
+        generation: "4",
+        types: ["migrated_empty_observation", "migrated_media"],
+      };
       const active = server(configuration);
+      expect(await checkList(active)).toMatchObject({ marked: true, eligible: true });
+      expect(await checkList(server({ ...authority, generation: "4" }))).toMatchObject({
+        eligible: false,
+      });
       const current = await active(auth(), check);
       if (current.status !== "preview") throw new Error("current fixture preview unavailable");
       const transport = vi.spyOn(globalThis, "fetch");

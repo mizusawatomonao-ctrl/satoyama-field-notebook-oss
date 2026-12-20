@@ -307,6 +307,15 @@ export default async function setup() {
       );
     }
     await ensureArchiveAuthorization(db);
+    // The staged shim does not maintain the Supabase migration ledger.
+    if (RLS_TEST_MODE === "shim") {
+      await db.query(
+        await readFile(
+          "supabase/migrations/20261220003837_observation_cleanup_eligibility.sql",
+          "utf8",
+        ),
+      );
+    }
   } finally {
     await db.end();
   }

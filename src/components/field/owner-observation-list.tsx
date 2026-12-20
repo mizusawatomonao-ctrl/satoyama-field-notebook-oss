@@ -318,7 +318,11 @@ function ObservationItem({
   if (blocked || current !== fence) return null;
   return (
     <li className="py-3">
-      <Link href={`/observations/${row.id}/edit`} className="flex items-start gap-3">
+      <Link
+        href={`/observations/${row.id}/edit`}
+        prefetch={false}
+        className="flex items-start gap-3"
+      >
         <NativeMediaSummary
           observationId={row.id}
           deliveryEnabled

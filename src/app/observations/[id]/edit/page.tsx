@@ -40,7 +40,7 @@ import { NativeObservationMedia } from "@/components/field/native-observation-me
 import { nativeMediaFeatures, nativeThumbnailAllowed } from "@/lib/media/native-v2/features";
 import { PhotoDisplayToggle } from "@/components/media/photo-display-toggle";
 import { photoDeleteEnabled } from "@/lib/test-delete/photo-server";
-import { observationDeleteEnabled } from "@/lib/test-delete/features";
+import { observationDeleteEnabled, testDeleteUiEnabled } from "@/lib/test-delete/features";
 import { readDisposalAuthority } from "@/lib/test-delete/disposal-authority";
 
 export default async function EditObservationPage({
@@ -161,6 +161,11 @@ export default async function EditObservationPage({
         title={archived ? "アーカイブ済みの観察" : canEdit ? "観察を編集" : "観察"}
         back={{ href: `/surveys/${survey.id}`, label: "調査に戻る" }}
       />
+      {isV2 && isOwner && testDeleteUiEnabled() ? (
+        <Link href="/my/test-records" prefetch={false} className="text-accent underline">
+          自分の観察検索に戻る
+        </Link>
+      ) : null}
       {!isV2 ? (
         <p role="status">
           {V1_READ_ONLY_MESSAGE} {V1_MEDIA_PAUSED_MESSAGE}

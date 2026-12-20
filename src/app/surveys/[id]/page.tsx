@@ -50,6 +50,7 @@ import {
 } from "@/lib/media/native-v2/features";
 import { vaultFirstCaptureEnabled } from "@/lib/local-drafts/v2-features";
 import { NativeMediaSummary } from "@/components/field/native-media-summary";
+import { testDeleteUiEnabled } from "@/lib/test-delete/features";
 import { OwnerObservationList } from "@/components/field/owner-observation-list";
 import { PhotoDisplayToggle } from "@/components/media/photo-display-toggle";
 
@@ -315,6 +316,11 @@ export default async function SurveyPage({
 
       <QueuePanel surveyId={survey.id} readOnly={!isV2 || archived || entry === null} />
 
+      {isV2 && user.is_anonymous === false && testDeleteUiEnabled() ? (
+        <Link href="/my/test-records" prefetch={false} className="text-accent underline">
+          調査を横断して自分の観察を探す
+        </Link>
+      ) : null}
       {canEnterObservations ? (
         <Card title="観察を追加">
           <ObservationForm

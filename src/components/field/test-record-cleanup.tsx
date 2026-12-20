@@ -3,6 +3,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useActiveNamespace } from "@/components/installation/active-namespace-provider";
 import { bindingKey, installationRuntime } from "@/lib/installation/runtime";
+import { MediaUnavailable } from "@/lib/media/native-v2/browser";
 import type { ActiveNamespace } from "@/lib/queue/db";
 import {
   confirmOwnerDelete,
@@ -99,7 +100,15 @@ export function CleanupJobStatus({ job, history = false }: { job: DeleteJob; his
     </>
   );
 }
-export function TestRecordCleanup({ withAttachments = false }: { withAttachments?: boolean }) {
+export function TestRecordCleanup({
+  withAttachments = false,
+  onIdentityLost,
+  onDisposed,
+}: {
+  withAttachments?: boolean;
+  onIdentityLost?: () => void;
+  onDisposed?: () => void;
+}) {
   const { namespace } = useActiveNamespace();
   const key = useSyncExternalStore(
     (notify) => installationRuntime.subscribe(notify),
@@ -113,14 +122,26 @@ export function TestRecordCleanup({ withAttachments = false }: { withAttachments
     return (
       <p role="status">本人の認証と端末の状態を確認しています。ログイン状態を確認してください。</p>
     );
-  return <CleanupBody key={key} namespace={namespace} withAttachments={withAttachments} />;
+  return (
+    <CleanupBody
+      key={key}
+      namespace={namespace}
+      withAttachments={withAttachments}
+      onIdentityLost={onIdentityLost}
+      onDisposed={onDisposed}
+    />
+  );
 }
 function CleanupBody({
   namespace,
   withAttachments,
+  onIdentityLost,
+  onDisposed,
 }: {
   namespace: ActiveNamespace;
   withAttachments: boolean;
+  onIdentityLost?: () => void;
+  onDisposed?: () => void;
 }) {
   const call = withAttachments ? observationDeleteCall : ownerDeleteCall;
   const receipts = withAttachments ? readObservationReceipts : readReceipts;
@@ -143,6 +164,7 @@ function CleanupBody({
   );
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("一覧を確認しています。");
+  const [jobsMessage, setJobsMessage] = useState("");
   const confirmation = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (previews.length) confirmation.current?.focus();
@@ -199,6 +221,47 @@ function CleanupBody({
   );
   const load = useCallback(
     async (signal: AbortSignal) => {
+      if (withAttachments) {
+        clearPrivateDisplay();
+        setMessage("候補一覧を確認しています。");
+        setJobsMessage("削除依頼を照合しています。");
+        const fail = (error: unknown, stream: "observations" | "jobs") => {
+          if (!current(signal)) return;
+          if (error instanceof MediaUnavailable) {
+            clearPrivateDisplay();
+            setMessage(identityUnavailable);
+            setJobsMessage("");
+            setBusy(false);
+            controller.current.abort();
+            onIdentityLost?.();
+          } else if (stream === "observations") {
+            setMessage("候補一覧を取得できません。通信状態を確認してください。");
+          } else {
+            setJobs([]);
+            setJobsMessage("削除依頼を照合できません。通信状態を確認してください。");
+          }
+        };
+        const candidates = call(namespace, signal, { action: "list", stream: "observations" })
+          .then((result) => {
+            if (!current(signal)) return;
+            if (result.status !== "listed") throw new Error("cleanup_list_unavailable");
+            setItems(result.items);
+            setNextCursor(result.nextCursor);
+            setMessage("");
+          })
+          .catch((error: unknown) => fail(error, "observations"));
+        const recovery = call(namespace, signal, { action: "list", stream: "jobs" })
+          .then(async (result) => {
+            if (!current(signal)) return;
+            if (result.status !== "listed") throw new Error("cleanup_jobs_unavailable");
+            setNextJobsCursor(result.nextJobsCursor);
+            await inspect(signal, result.jobs, true);
+            if (current(signal)) setJobsMessage("");
+          })
+          .catch((error: unknown) => fail(error, "jobs"));
+        await Promise.all([candidates, recovery]);
+        return;
+      }
       const result = await call(namespace, signal, { action: "list" }).catch(() => null);
       if (!current(signal)) return;
       if (result?.status !== "listed") {
@@ -226,7 +289,7 @@ function CleanupBody({
         }
       }
     },
-    [namespace, current, call, inspect, clearPrivateDisplay],
+    [namespace, current, call, inspect, clearPrivateDisplay, withAttachments, onIdentityLost],
   );
   useEffect(() => {
     controller.current = new AbortController();
@@ -250,7 +313,7 @@ function CleanupBody({
       ]);
       setNextCursor(result.nextCursor);
     } else {
-      updateJobs(result.jobs, true);
+      if (!withAttachments) updateJobs(result.jobs, true);
       setNextJobsCursor(result.nextJobsCursor);
       await inspect(signal, result.jobs, false, cursor);
       if (!current(signal)) return;
@@ -266,10 +329,18 @@ function CleanupBody({
     setBusy(true);
     try {
       await action(signal);
-    } catch {
+    } catch (error) {
       if (current(signal)) {
-        clearPrivateDisplay();
-        setMessage(identityUnavailable);
+        if (error instanceof MediaUnavailable || !withAttachments) {
+          clearPrivateDisplay();
+          setJobsMessage("");
+          setMessage(identityUnavailable);
+          if (error instanceof MediaUnavailable) onIdentityLost?.();
+        } else {
+          setPreviews([]);
+          setConfirmed(false);
+          setMessage("通信結果を確認できません。同じ依頼の状態を照合してください。");
+        }
       }
     } finally {
       lock.current = false;
@@ -375,6 +446,7 @@ function CleanupBody({
     setConfirmed(false);
     setSelected([]);
     setBatchResults(results);
+    if (done) onDisposed?.();
     setMessage(
       done === batch.length
         ? hasPreviewOnly
@@ -397,7 +469,7 @@ function CleanupBody({
   const archivesObservation = previews.some((p) => p.disposal?.previewOnly);
   return (
     <section className="space-y-4">
-      <p>観察詳細で「整理候補にする」を選ぶと、この画面で削除内容を確認できます。</p>
+      <p>検索結果の「この観察の整理を開く」または観察詳細で整理候補を変更できます。</p>
       <p role="status" aria-live="polite">
         {message}
       </p>
@@ -580,6 +652,7 @@ function CleanupBody({
               </ul>
             </details>
           ) : null}
+          {jobsMessage ? <p aria-live="polite">{jobsMessage}</p> : null}
           {pendingJobs.length ? (
             <section aria-label="処理中・確認が必要な削除" className="space-y-2 rounded border p-3">
               <h2 className="font-semibold">処理中・確認が必要な削除</h2>

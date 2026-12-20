@@ -169,7 +169,7 @@ export function createMediaDisposalServer(
           signal,
           verify,
           showDisposalKind,
-          "statusOnly" in input,
+          input.action === "preview" || "statusOnly" in input,
         );
       if ((input.action === "inspect" && (!mediaId || "statusOnly" in input)) || !enabled)
         return mediaId ? { status: "needs_check" } : null;
