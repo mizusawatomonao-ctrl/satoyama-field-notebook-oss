@@ -954,12 +954,17 @@ test.describe("whole observation owner flow", () => {
         const page = await context.newPage();
         const x = await seedPhotos(true, true);
         const fromDetail = loss !== "lost_response";
+        const fromSearch = device === "android" && loss === "lost_response";
         let allowList = !fromDetail;
         let listCalls = 0;
         let failed = false;
         let confirms = 0;
         await page.route("**/api/test-delete", async (route) => {
-          const action = route.request().postDataJSON().action;
+          const { action, stream } = route.request().postDataJSON();
+          if (fromSearch && action === "observation_list" && stream === "observations") {
+            await route.fulfill({ status: 503, json: { status: "unavailable" } });
+            return;
+          }
           if (action === "observation_list") {
             listCalls++;
             if (!allowList) {
@@ -985,13 +990,21 @@ test.describe("whole observation owner flow", () => {
             await page.locator(`a[href="/observations/${x.observationId}/edit"]`).click();
             await expect(page.getByRole("heading", { name: "写真・動画の原本" })).toBeVisible();
             await page.getByRole("button", { name: "この観察を削除", exact: true }).click();
+          } else if (fromSearch) {
+            await page.getByRole("link", { name: "観察記録の整理" }).click();
+            const search = page.getByRole("region", { name: "自分の観察を探す" });
+            const result = search.getByRole("listitem").filter({
+              has: page.locator(`a[href="/observations/${x.observationId}/edit"]`),
+            });
+            await result.getByRole("button", { name: "この観察の整理を開く" }).click();
+            await result.getByRole("button", { name: "削除内容を確認", exact: true }).click();
           } else {
             await page.getByRole("link", { name: "観察記録の整理" }).click();
             await page.getByRole("checkbox", { name: /削除試験の観察1/ }).check();
             await page.getByRole("button", { name: "選択した1件の削除内容を確認" }).click();
           }
           const confirmation = page.getByLabel(
-            fromDetail ? "観察一式の削除内容を確認" : "削除内容の確認",
+            fromDetail || fromSearch ? "観察一式の削除内容を確認" : "削除内容の確認",
           );
           await expect(confirmation).toContainText("写真 2件・動画 1件");
           await expect(confirmation).toContainText("本人が不要と判断した実地の未採用記録");
@@ -1000,6 +1013,13 @@ test.describe("whole observation owner flow", () => {
             "端末Vault、写真アプリ、外部に保管した原本は残ります",
           );
           expect(confirms).toBe(0);
+          expect(
+            (
+              await pool.query("select 1 from private.test_delete_jobs where observation_id=$1", [
+                x.observationId,
+              ])
+            ).rowCount,
+          ).toBe(0);
           expect(
             await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
           ).toBe(true);
@@ -1025,6 +1045,15 @@ test.describe("whole observation owner flow", () => {
             await expect(page.getByText(/削除が完了しました/)).toBeVisible({
               timeout: 45000,
             });
+          const jobIds = async () =>
+            (
+              await pool.query(
+                "select id,request_id,parent_job_id from private.test_delete_jobs where observation_id=$1 order by id",
+                [x.observationId],
+              )
+            ).rows;
+          const acceptedJobs = fromSearch ? await jobIds() : [];
+          if (fromSearch) expect(acceptedJobs.filter((job) => job.parent_job_id)).toHaveLength(3);
           if (fromDetail) {
             expect(listCalls).toBe(0);
             await page.getByRole("link", { name: "調査一覧に戻る" }).click();
@@ -1034,6 +1063,7 @@ test.describe("whole observation owner flow", () => {
             allowList = true;
             await page.goto("/my/test-records");
           } else await page.reload();
+          if (fromSearch) await expect(page.getByText(/候補一覧を取得できません/)).toBeVisible();
           await page.getByText("削除履歴", { exact: true }).click();
           await expect(page.getByText(/削除を依頼した観察：完了（最終確認/)).toBeVisible({
             timeout: 45000,
@@ -1045,6 +1075,7 @@ test.describe("whole observation owner flow", () => {
             )
           ).rows;
           expect(parent).toHaveLength(1);
+          if (fromSearch) expect(await jobIds()).toEqual(acceptedJobs);
           const receipt = await page.evaluate(() => {
             const key = Object.keys(localStorage).find((k) =>
               k.startsWith("satoyama.test-delete.observations.v1:"),
