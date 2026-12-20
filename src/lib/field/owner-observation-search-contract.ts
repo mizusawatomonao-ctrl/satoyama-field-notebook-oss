@@ -9,6 +9,7 @@ export const observationSearchInput = z
     from: instant.optional(),
     through: instant.optional(),
     unnamed: z.boolean(),
+    withoutAttachments: z.boolean().optional(),
     cursor: observationSearchCursor.optional(),
   })
   .refine(
@@ -27,6 +28,7 @@ export const observationSearchPage = z.strictObject({
         surveyStartedAt: instant,
         surveyTimeZone: z.string(),
         surveyLabel: z.string().nullable(),
+        attachmentState: z.enum(["none", "history_only"]).optional(),
       }),
     )
     .max(20),

@@ -177,7 +177,13 @@ describe.skipIf(!STACK_AVAILABLE)("native v2 thumbnail on real Auth and Storage"
           headers.creator!,
           headers.viewer!,
           headers.other!,
-          { mediaId: media, reservationId: r.id, operationId: r.operation_id, sha256 },
+          {
+            mediaId: media,
+            reservationId: r.id,
+            operationId: r.operation_id,
+            storagePath: r.storage_path,
+            sha256,
+          },
           caller.config.connectionString,
         );
       await admin.query(

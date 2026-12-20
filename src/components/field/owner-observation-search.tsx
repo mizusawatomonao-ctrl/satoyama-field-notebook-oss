@@ -16,10 +16,16 @@ import { formatInstant } from "@/lib/time/zoned";
 import { ObservationDeletePanel } from "./observation-delete-panel";
 import { TestRecordCleanup } from "./test-record-cleanup";
 
-type Filters = { from: string; through: string; unnamed: boolean; surveyId?: string };
+type Filters = {
+  from: string;
+  through: string;
+  unnamed: boolean;
+  withoutAttachments: boolean;
+  surveyId?: string;
+};
 type Cursor = ObservationSearchInput["cursor"];
 type Position = { filters: Filters; cursors: Cursor[] };
-const initial = { from: "", through: "", unnamed: false };
+const initial = { from: "", through: "", unnamed: false, withoutAttachments: false };
 let returnPosition: { key: string; position: Position; scroll: number } | undefined;
 
 function surveyName(row: ObservationSearchPage["rows"][number]) {
@@ -105,6 +111,7 @@ function SearchBody({
             from: filters.from ? new Date(filters.from).toISOString() : undefined,
             through: filters.through ? new Date(filters.through).toISOString() : undefined,
             unnamed: filters.unnamed,
+            ...(filters.withoutAttachments && { withoutAttachments: true }),
             cursor: cursors.at(-1),
           };
           const response = await fetch("/api/test-delete", {
@@ -225,6 +232,14 @@ function SearchBody({
             />{" "}
             名前未入力のみ
           </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={draft.withoutAttachments}
+              onChange={(e) => setDraft({ ...draft, withoutAttachments: e.target.checked })}
+            />
+            添付なしのみ
+          </label>
           <button type="submit" className={secondaryButtonClass} disabled={loading}>
             検索する
           </button>
@@ -247,6 +262,11 @@ function SearchBody({
                 <p>
                   {formatInstant(row.observedAt, row.surveyTimeZone)} ／ {surveyName(row)}
                 </p>
+                {row.attachmentState ? (
+                  <p className="text-sm">
+                    {row.attachmentState === "history_only" ? "添付なし・履歴あり" : "添付なし"}
+                  </p>
+                ) : null}
                 {row.note ? <p className="whitespace-pre-wrap text-sm">{row.note}</p> : null}
                 {withAttachments ? (
                   <button

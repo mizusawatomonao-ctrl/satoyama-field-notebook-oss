@@ -2722,8 +2722,9 @@ async function seed(
 test("finds unmarked, unnamed observations in different ended surveys and restores a page", async ({
   page,
 }) => {
-  const first = await seed(22, false);
+  const first = await seed(23, false);
   const second = await seed(1, false, { owner: first.user });
+  const excluded = [...first.ids].sort().at(-1)!;
   const db = await pool.connect();
   try {
     await db.query("begin");
@@ -2737,6 +2738,10 @@ test("finds unmarked, unnamed observations in different ended surveys and restor
         where id=any($1::uuid[])`,
       [[...first.ids, ...second.ids]],
     );
+    await db.query("update public.media_assets set observation_id=$1 where id=$2", [
+      excluded,
+      first.own[0],
+    ]);
     await db.query("commit");
   } finally {
     await db.query("rollback");
@@ -2756,6 +2761,32 @@ test("finds unmarked, unnamed observations in different ended surveys and restor
   await search.getByRole("checkbox", { name: "名前未入力のみ" }).check();
   await search.getByRole("button", { name: "検索する" }).click();
   const links = search.getByRole("link", { name: "名前未入力の観察" });
+  await expect(search.locator(`a[href="/observations/${excluded}/edit"]`)).toBeVisible();
+  const attachmentFilter = search.getByRole("checkbox", { name: "添付なしのみ" });
+  await attachmentFilter.check();
+  const searchResponse = page.waitForResponse(
+    (response) =>
+      response.url().endsWith("/api/test-delete") &&
+      response.request().method() === "POST" &&
+      response.request().postDataJSON()?.withoutAttachments === true,
+  );
+  await search.getByRole("button", { name: "検索する" }).click();
+  await expect(search.getByText("添付なし", { exact: true })).toHaveCount(20);
+  const authorized = await searchResponse;
+  expect(authorized.status()).toBe(200);
+  expect((await authorized.allHeaders())["cache-control"]).toContain("no-store");
+  const requestHeaders = authorized.request().headers();
+  const denied = await page.request.post(authorized.url(), {
+    data: authorized.request().postDataJSON(),
+    headers: {
+      origin: new URL(authorized.url()).origin,
+      authorization: requestHeaders.authorization,
+      "x-auth-context-id": requestHeaders["x-auth-context-id"],
+      "x-installation-id": randomUUID(),
+    },
+  });
+  expect(denied.status()).toBe(403);
+  expect(await denied.text()).toBe("");
   await expect(links).toHaveCount(20);
   const firstPage = await links.evaluateAll((items) =>
     items.map((item) => item.getAttribute("href")),
@@ -2766,13 +2797,17 @@ test("finds unmarked, unnamed observations in different ended surveys and restor
     items.map((item) => item.getAttribute("href")),
   );
   expect([...firstPage, ...secondPage].sort()).toEqual(
-    [...first.ids, ...second.ids].map((id) => `/observations/${id}/edit`).sort(),
+    [...first.ids, ...second.ids]
+      .filter((id) => id !== excluded)
+      .map((id) => `/observations/${id}/edit`)
+      .sort(),
   );
   expect(images).toEqual([]);
   await links.first().click();
   await page.getByRole("link", { name: "自分の観察検索に戻る" }).click();
   await expect(search.getByRole("checkbox", { name: "名前未入力のみ" })).toBeChecked();
   await expect(links).toHaveCount(3);
+  await expect(attachmentFilter).toBeChecked();
   expect(new URL(page.url()).search).toBe("");
 });
 

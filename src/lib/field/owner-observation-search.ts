@@ -5,6 +5,11 @@ import type { Database } from "@/lib/supabase/database.generated";
 import { createUploadIdentityVerifier } from "@/lib/media/native-v2/identity";
 import { DeliveryError } from "@/lib/media/delivery/protocol";
 import { getPublicEnv } from "@/lib/env";
+import {
+  createTestDeleteDb,
+  testDeleteDbConfig,
+  TestDeleteRejected,
+} from "@/lib/test-delete/server";
 import { isValidTimeZone } from "@/lib/time/zoned";
 import {
   observationSearchPage,
@@ -28,6 +33,30 @@ export async function searchOwnObservations(request: Request, input: Observation
   );
   const identity = await verify(request, signal);
   if (identity.anonymous || !identity.authSessionId) throw new DeliveryError(403);
+
+  if (input.withoutAttachments) {
+    const db = createTestDeleteDb(testDeleteDbConfig());
+    try {
+      const result = observationSearchPage.parse(
+        await db.searchWithoutAttachments(identity, input),
+      );
+      if (result.rows.some((row) => row.attachmentState === undefined))
+        throw new Error("search_attachment_state_unavailable");
+      const current = await verify(request, signal);
+      if (current.subject !== identity.subject || current.binding !== identity.binding)
+        throw new DeliveryError(403);
+      return {
+        ...result,
+        rows: result.rows.map((row) => ({
+          ...row,
+          surveyTimeZone: isValidTimeZone(row.surveyTimeZone) ? row.surveyTimeZone : "UTC",
+        })),
+      };
+    } catch (error) {
+      if (error instanceof TestDeleteRejected) throw new DeliveryError(403);
+      throw error;
+    }
+  }
 
   // All reads use the same verified Bearer and remain subject to contributor RLS.
   const client = createClient<Database>(
