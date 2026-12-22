@@ -1,33 +1,41 @@
 # Satoyama Field Notebook
 
-生き物や環境の観察を、日時・場所・写真などの根拠とともに記録するフィールドノートです。端末に保存した記録はオフラインでも扱えます。通信が戻ったら、対象と権限を確認して同期できます。
+[日本語](README.ja.md) · [Try it locally](docs/TRY_IT.md) · [Features and conditions](docs/FEATURES.md)
 
-## 合成データで試す
+In Japan’s *satoyama* landscapes, woods, fields, ponds and villages sit side by side. You spot a flower you can’t name. Write down “five white petals” and keep walking. Later, open the survey to see where and when you found it. Satoyama Field Notebook helps naturalists and citizen science groups keep these observations together.
 
-Node.js 22、pnpm 10.33.0、Docker を使います。専用のローカル環境で実行してください。
+## What you can try
 
-```sh
-pnpm install --frozen-lockfile
-pnpm db:start
-pnpm exec supabase status
-cp .env.example .env.local
-pnpm dev
-```
+**The app is under development. The interface is in Japanese.** To explore the source locally, use Docker, Node.js 22.13 or later in the 22.x line and pnpm 10.33.0. Use fictional data in a disposable local environment. There is no hosted demo.
 
-`.env.local` に、このローカル Supabase の publishable key を設定します。ブラウザで http://localhost:3000 を開き、架空の場所と記録を作成してください。テスト用の DB や Storage には、実データや他環境の資格情報を入れないでください。
+- **Starting from an empty database?** Follow [the local guide](docs/TRY_IT.md) to start the app, create a test account in local Studio, sign in and make a fictional site. Finish by checking the site on the home page. The site form creates a legacy site. A new account cannot start recording observations from this site.
+- **Already a contributor to an open local test session?** Use the same guide to save two text observations and find both in the same survey after reloading. The guide includes the Japanese labels. A viewer can read the permitted details. Recording requires a contributor role and an open session.
+- **Evaluating for a group?** Check who can manage programs, create sessions, contribute or view records. The local setup does not provision these roles. Plan for database, storage, network and backup costs before running a shared service. Assign responsibility for access reviews and recovery.
 
-## 機能とデータの責任
+## Where a record goes
 
-観察の記録、調査地・セッション、端末からの同期、原本保全と来歴の確認を支えるコードを含みます。メディア配送、プレビュー専用同期、端末原本の外部保全、サーバー上の整理などの段階導入機能は既定で無効です。有効化に必要な認可と保全条件は [機能と利用条件](docs/FEATURES.md) を参照してください。
+A new text observation first enters this browser's local queue. A device save message confirms that step. With connectivity and current access, the app attempts to send it to the configured Supabase database. Check the list again online. Keep the same browser profile and origin until you have verified the result. Clearing site data can lose pending work.
 
-観察記録の利用者は、観察場所や個人が分かる情報を共有する前に、必要な権利と公開範囲を確認してください。記録の作成と科学的報告への採用は別の判断です。
+An open form and a fresh offline visit behave differently. Do not rely on reopening a survey offline. Use a single tab on one device. Limit the exercise to creating and reading new text entries. Leave saved observations unchanged and avoid concurrent editing. Photo capture through staged workflows, media delivery, preview-only sync, external custody and cleanup are outside this walkthrough. Keep independent copies of originals. A preview or a successful text sync cannot prove an original is safe.
 
-## ソースとライセンス
+Before sharing any records, check permissions, personal details, sensitive locations and the audience. Creating an observation does not qualify it for a scientific monitoring report.
 
-メンテナーが許諾権限を持つ自作部分には [MIT ライセンス](LICENSE) を適用します。第三者のコード・文書・素材と依存パッケージには、それぞれの利用条件が適用されます。[第三者の著作権表示と許諾条件](THIRD_PARTY_NOTICES.md) を確認してください。
+## Direction
 
-初期の配布範囲は、ソース、設定、データベースのマイグレーション、テスト、文書、権利を確認した合成素材です。ビルド済みアプリ、依存バイナリ、実際の観察記録や運用資料は含みません。この範囲は今回の配布内容を説明するもので、MIT ライセンスによる許諾を制限しません。
+- **Now** · Create a local site. In a prepared session, record and revisit text observations.
+- **Next candidate** · Make the first recording session easier to set up and identify.
+- **Under consideration** · Help observers return to unfinished notes and distinguish local saves from server receipts.
 
-開発中の機能があり、ソースの公開によって一般向けのホストサービスの提供や科学的な報告への採用を保証するものではありません。評価には合成データを使い、共同利用や一般公開の前に、認可、原本の保全、位置情報と個人情報の保護を確認してください。ビルドの再配布やブラウザへの配信の際は、実際の同梱物に応じて許諾条件、必要な通知、対応するソースの提供方法を確認してください。
+These are possible improvements, with no delivery dates.
 
-[開発と検証](CONTRIBUTING.md) · [脆弱性の報告](SECURITY.md)
+## Help and contributions
+
+For ordinary questions, use [Issues](https://github.com/mizusawatomonao-ctrl/satoyama-field-notebook-oss/issues). Include the version or commit, environment, a fictional example, expected result and actual result. Leave out real records, images, locations, credentials, personal details and raw logs.
+
+Report security or privacy concerns privately through [Security](SECURITY.md). If the reporting button is unavailable, ask only how to contact the maintainer privately. Response times are not guaranteed. See [Contributing](CONTRIBUTING.md) for development, testing and contribution terms.
+
+## Source and licensing
+
+The [MIT License](LICENSE) applies to original work the maintainer can license. Third-party code, documentation, assets and dependencies retain their own terms. See [Third-party notices](THIRD_PARTY_NOTICES.md).
+
+This distribution covers source, configuration, database migrations, tests, documentation and synthetic assets reviewed for distribution. It excludes compiled apps, dependency binaries, real field records and operational materials. This description does not limit the MIT grant. Before distributing a build or serving code to browsers, check the actual components, required notices and corresponding source obligations.
