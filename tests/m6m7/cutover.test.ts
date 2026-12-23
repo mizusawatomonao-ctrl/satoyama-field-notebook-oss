@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 vi.mock("server-only", () => ({}));
 import { m6ApprovalFixture } from "../fixtures/m6-approval";
 import { dedicatedDeliveryCaller } from "../fixtures/m4b-server";
+import { searchOwnObservations } from "../../src/lib/field/owner-observation-search";
 import { getObservationRoute } from "../../src/lib/field/session-route-access";
 import { getSessionEntryPlaceCatalog } from "../../src/lib/field/session-place";
 import { deliver } from "../../src/lib/media/delivery/protocol";
@@ -1064,6 +1065,53 @@ describe.skipIf(!runtime)("real local Auth/Storage -> selected Survey seal -> M7
         ).rows[0].payload;
       expect(await status(first.observationId)).toEqual({ state: "present" });
 
+      vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", runtime!.projectUrl);
+      vi.stubEnv("NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY", runtime!.publishableKey);
+      const search = () =>
+        searchOwnObservations(auth(), {
+          action: "observation_search",
+          surveyId: disposalSurvey,
+          unnamed: true,
+        });
+      expect((await search()).rows).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: first.observationId,
+            name: null,
+            surveyId: disposalSurvey,
+          }),
+        ]),
+      );
+      const ownerClient = createClient<Database>(runtime!.projectUrl, runtime!.publishableKey, {
+        accessToken: async () => ownerToken,
+      });
+      expect(await getObservationRoute(ownerClient, first.observationId)).toMatchObject({
+        kind: "direct",
+        observation: { id: first.observationId },
+      });
+      const requests = async () =>
+        (
+          await admin!.query(
+            "select request_id from private.test_delete_jobs where observation_id=$1",
+            [first.observationId],
+          )
+        ).rows;
+
+      const mark = (marked: boolean) =>
+        run(auth(), { action: "candidate", observationId: first.observationId, marked });
+      const checkList = async (select: typeof run) => {
+        const list = await select(auth(), { action: "list", stream: "observations" });
+        expect(list.status).toBe("listed");
+        if (list.status !== "listed") throw new Error("migrated fixture list unavailable");
+        return list.items.find((item) => item.observationId === first.observationId);
+      };
+      expect(await mark(true)).toMatchObject({ status: "candidate", marked: true });
+      expect(await checkList(run)).toMatchObject({ marked: true, eligible: true });
+      expect(await mark(false)).toMatchObject({ status: "candidate", marked: false });
+      expect(await checkList(run)).toBeUndefined();
+      expect((await search()).rows.some((row) => row.id === first.observationId)).toBe(true);
+      expect(await mark(true)).toMatchObject({ status: "candidate", marked: true });
+
       const preview = await run(auth(), check);
       expect(preview).toMatchObject({ status: "preview", confirmationVersion: 2 });
       if (preview.status !== "preview") throw new Error("migrated fixture preview unavailable");
@@ -1109,13 +1157,22 @@ describe.skipIf(!runtime)("real local Auth/Storage -> selected Survey seal -> M7
       await admin!.query("select private.disposal_configure(2,'{}',null)");
       expect((await run(auth(), { ...consent, token: fresh.token })).status).toBe("review_again");
       await admin!.query(
-        "select private.disposal_configure(3,array['migrated_empty_observation'],$1)",
+        "select private.disposal_configure(3,array['migrated_empty_observation','migrated_media'],$1)",
         [login],
       );
-      const configuration = { ...authority, generation: "4" };
+      const configuration = {
+        ...authority,
+        generation: "4",
+        types: ["migrated_empty_observation", "migrated_media"],
+      };
       const active = server(configuration);
+      expect(await checkList(active)).toMatchObject({ marked: true, eligible: true });
+      expect(await checkList(server({ ...authority, generation: "4" }))).toMatchObject({
+        eligible: false,
+      });
       const current = await active(auth(), check);
       if (current.status !== "preview") throw new Error("current fixture preview unavailable");
+      expect(await requests()).toEqual([]);
       const transport = vi.spyOn(globalThis, "fetch");
       try {
         const lostCommit = vi.fn<typeof db.bundleUi>(async (...args) => {
@@ -1142,6 +1199,8 @@ describe.skipIf(!runtime)("real local Auth/Storage -> selected Survey seal -> M7
         state: "disposed",
         requestId: first.requestId,
       });
+      expect(await requests()).toEqual([{ request_id: first.requestId }]);
+      expect((await search()).rows.some((row) => row.id === first.observationId)).toBe(false);
       expect(await evidence()).toEqual(beforeEvidence);
       expect(
         (
@@ -1205,6 +1264,7 @@ describe.skipIf(!runtime)("real local Auth/Storage -> selected Survey seal -> M7
       });
       await originalBytes();
     } finally {
+      vi.unstubAllEnvs();
       await caller.end();
     }
   });

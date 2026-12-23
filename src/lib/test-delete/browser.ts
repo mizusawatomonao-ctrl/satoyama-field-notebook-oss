@@ -2,7 +2,11 @@
 import { z } from "zod";
 import { bindingKey } from "../installation/runtime";
 import type { ActiveNamespace } from "../queue/db";
-import { withNativeMediaContext, type NativeMediaContext } from "../media/native-v2/browser";
+import {
+  MediaUnavailable,
+  withNativeMediaContext,
+  type NativeMediaContext,
+} from "../media/native-v2/browser";
 import { syncedDerivativeCache } from "../media/synced-derivative-cache";
 import {
   cleanupStatusVersionHeader,
@@ -59,6 +63,7 @@ async function call(
     signal: AbortSignal.any([context.signal, AbortSignal.timeout(45_000)]),
   });
   context.assertCurrent();
+  if (response.status === 401 || response.status === 403) throw new MediaUnavailable();
   if (!response.ok) throw new Error("test_delete_unavailable");
   const value = deleteOutput.parse(await response.json());
   context.assertCurrent();
@@ -209,7 +214,7 @@ export async function inspectReceipts(
       { action: "inspect", ...value },
       bundle,
     ).catch((error: unknown) => {
-      if (!bundle || signal.aborted) throw error;
+      if (!bundle || signal.aborted || error instanceof MediaUnavailable) throw error;
       return null;
     });
     if ((!result || result.status === "unavailable") && bundle && indexEntry) {
@@ -220,7 +225,10 @@ export async function inspectReceipts(
         signal,
         { action: "inspect", ...value, statusOnly: true },
         true,
-      ).catch(() => null);
+      ).catch((error: unknown) => {
+        if (error instanceof MediaUnavailable) throw error;
+        return null;
+      });
     }
     if (!result || result.status === "unavailable") {
       if (!bundle) throw new Error("test_delete_unavailable");
@@ -238,7 +246,7 @@ export async function inspectReceipts(
         const currentEntry = currentList.jobs.find(
           (job) => job.requestId === value.requestId && sameTarget(job, value),
         );
-        if (!currentEntry) throw new Error("test_delete_unavailable");
+        if (!currentEntry) continue;
         const job: DeleteJob = {
           ...value,
           status: "needs_check",

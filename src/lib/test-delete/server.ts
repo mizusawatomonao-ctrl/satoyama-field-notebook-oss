@@ -3,6 +3,7 @@ import { Client, type ClientConfig } from "pg";
 import { deliveryDbConfig } from "../media/delivery/db";
 import { createUploadIdentityVerifier } from "../media/native-v2/identity";
 import type { UploadIdentity } from "../media/native-v2/protocol";
+import type { ObservationSearchInput } from "../field/owner-observation-search-contract";
 import type { UpperInput } from "./upper-contract";
 
 export const DELETE_CALLER_CHECK = `select session_user=current_user and
@@ -136,6 +137,24 @@ export function createTestDeleteDb(config: ClientConfig) {
         operation,
         input,
       ]);
+    },
+    searchWithoutAttachments(identity: UploadIdentity, input: ObservationSearchInput) {
+      if (identity.anonymous || !identity.authSessionId) throw new TestDeleteRejected();
+      return transaction(
+        "select private.search_own_observations_without_attachments($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) payload",
+        [
+          identity.subject,
+          identity.expiresAt,
+          identity.binding,
+          identity.authSessionId,
+          input.surveyId ?? null,
+          input.from ?? null,
+          input.through ?? null,
+          input.unnamed,
+          input.cursor?.at ?? null,
+          input.cursor?.id ?? null,
+        ],
+      );
     },
     bundleUi(
       identity: UploadIdentity,

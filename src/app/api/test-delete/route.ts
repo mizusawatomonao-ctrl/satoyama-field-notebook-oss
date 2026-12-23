@@ -1,4 +1,7 @@
 import { NextResponse } from "next/server";
+import { observationSearchInput } from "@/lib/field/owner-observation-search-contract";
+import { searchOwnObservations } from "@/lib/field/owner-observation-search";
+import { DeliveryError } from "@/lib/media/delivery/protocol";
 import { deleteInput, observationDeleteInput } from "@/lib/test-delete/contract";
 import { testDeleteUiEnabled, observationDeleteEnabled } from "@/lib/test-delete/features";
 import { createOwnerObservationDeleteServer } from "@/lib/test-delete/observation-server";
@@ -34,8 +37,8 @@ async function boundedBody(request: Request) {
   return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
 }
 export async function POST(request: Request) {
-  const reply = (value: unknown) =>
-    NextResponse.json(value, { headers: { "Cache-Control": "private, no-store" } });
+  const reply = (value: unknown, status = 200) =>
+    NextResponse.json(value, { status, headers: { "Cache-Control": "private, no-store" } });
   if (!testDeleteUiEnabled()) return reply({ status: "unavailable" });
   // Bearer-only; reject cross-origin fetches before Auth/DB resolution. Refusals
   // never include SQL messages, scope reasons or whether a requested ID exists.
@@ -58,6 +61,22 @@ export async function POST(request: Request) {
   try {
     const text = await boundedBody(request);
     const raw = JSON.parse(text);
+    if (raw?.action === "observation_search") {
+      const search = observationSearchInput.safeParse(raw);
+      if (!search.success)
+        return new NextResponse(null, {
+          status: 400,
+          headers: { "Cache-Control": "private, no-store" },
+        });
+      try {
+        return reply(await searchOwnObservations(request, search.data));
+      } catch (error) {
+        return new NextResponse(null, {
+          status: error instanceof DeliveryError ? error.status : 503,
+          headers: { "Cache-Control": "private, no-store" },
+        });
+      }
+    }
     if (raw?.scope === "upper") {
       const result = await createUpperCleanupServer()(request, upperInput.parse(raw));
       if (result.status === "unavailable" || result.status === "needs_check") await refusalFloor();
@@ -95,6 +114,13 @@ export async function POST(request: Request) {
     // This floor reduces fast ID-probing distinctions; it is not deletion or
     // Storage convergence evidence.
     await refusalFloor();
-    return reply({ status: "unavailable" });
+    return reply(
+      { status: "unavailable" },
+      observationList && request.headers.get("x-sfn-cleanup-status-version") === "2"
+        ? error instanceof DeliveryError
+          ? error.status
+          : 503
+        : 200,
+    );
   }
 }

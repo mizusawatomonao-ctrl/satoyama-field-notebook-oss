@@ -17,6 +17,8 @@ import { SUPABASE_ANON_KEY, SUPABASE_URL } from "../stack/config";
 import { POST as reconcileOriginal } from "../../src/app/api/media/native-v2/route";
 import { dedicatedDeliveryCaller } from "./m4b-server";
 import { deliver } from "../../src/lib/media/delivery/protocol";
+import { createUploadIdentityVerifier } from "../../src/lib/media/native-v2/identity";
+import { observationSearchPage } from "../../src/lib/field/owner-observation-search-contract";
 import { createIdentityVerifier } from "../../src/lib/media/delivery/identity";
 import { createStoragePreparer } from "../../src/lib/media/delivery/storage";
 import { registerDelivery } from "../../src/lib/media/delivery/control";
@@ -28,8 +30,10 @@ async function checkScopedPreviewDisposal(
   f: FinalizationFixture,
   headers: Record<string, string>,
   target: { mediaId: string; path: string },
-  originalMedia: string,
+  original: { mediaId: string; storagePath: string; sha256: string },
   wholeObservation: string,
+  historyObservation: string,
+  historyTarget: { mediaId: string; path: string },
 ) {
   const role = "a_disposal_" + randomUUID().replaceAll("-", "");
   const password = randomUUID();
@@ -37,7 +41,7 @@ async function checkScopedPreviewDisposal(
   location.username = role;
   location.password = password;
   const owner = f.actors.creator;
-  const observations = [f.observation, wholeObservation];
+  const observations = [f.observation, wholeObservation, historyObservation];
   const connection = await admin.connect();
   let generation: string | undefined;
   try {
@@ -91,6 +95,66 @@ async function checkScopedPreviewDisposal(
         method: "POST",
         headers: { ...headers, "x-sfn-cleanup-status-version": "2" },
       });
+    const verified = await createUploadIdentityVerifier(SUPABASE_URL, SUPABASE_ANON_KEY)(
+      request(),
+      AbortSignal.timeout(5_000),
+    );
+    const readEmpty = async () =>
+      observationSearchPage.parse(
+        await createTestDeleteDb(config).searchWithoutAttachments(verified, {
+          action: "observation_search",
+          surveyId: f.survey,
+          unnamed: false,
+          withoutAttachments: true,
+        }),
+      );
+    const before = (await readEmpty()).rows.map((row) => row.id);
+    for (const observationId of observations) expect(before).not.toContain(observationId);
+    const historyChoice = {
+      observationId: historyObservation,
+      mediaId: historyTarget.mediaId,
+      requestId: randomUUID(),
+    };
+    const historyReview = await server(request(), { action: "preview", ...historyChoice });
+    if (historyReview.status !== "preview") throw new Error("history preview unavailable");
+    expect(
+      await server(request(), {
+        action: "confirm",
+        ...historyChoice,
+        token: historyReview.token,
+        confirmationVersion: 3,
+        confirmed: true,
+      }),
+    ).toMatchObject({ status: "done", requestId: historyChoice.requestId });
+    expect(await server(request(), { action: "inspect", ...historyChoice })).toMatchObject({
+      status: "done",
+      requestId: historyChoice.requestId,
+    });
+    expect((await readEmpty()).rows).toContainEqual(
+      expect.objectContaining({
+        id: historyObservation,
+        attachmentState: "history_only",
+      }),
+    );
+    const service = createClient(SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY!);
+    expect(
+      (await service.storage.from("v2-previews").download(historyTarget.path)).error,
+    ).not.toBeNull();
+    const retainedOriginal = await service.storage.from("v2-media").download(original.storagePath);
+    expect(retainedOriginal.error).toBeNull();
+    expect(
+      createHash("sha256")
+        .update(Buffer.from(await retainedOriginal.data!.arrayBuffer()))
+        .digest("hex"),
+    ).toBe(original.sha256);
+    expect(
+      (
+        await admin.query("select 1 from private.owner_preview_receipts where media_id=$1", [
+          historyTarget.mediaId,
+        ])
+      ).rowCount,
+    ).toBe(1);
+
     const choice = {
       requestId: randomUUID(),
       observationId: f.observation,
@@ -133,7 +197,7 @@ async function checkScopedPreviewDisposal(
         await admin.query(
           `select 1 from public.observations o join public.media_assets m on m.observation_id=o.id
        where o.id=$1 and o.archived_at is null and m.id=$2`,
-          [f.observation, originalMedia],
+          [f.observation, original.mediaId],
         )
       ).rowCount,
     ).toBe(1);
@@ -222,7 +286,13 @@ export async function checkOwnerPreviewStack(
   headers: Record<string, string>,
   viewer: Record<string, string>,
   other: Record<string, string>,
-  original: { mediaId: string; reservationId: string; operationId: string; sha256: string },
+  original: {
+    mediaId: string;
+    reservationId: string;
+    operationId: string;
+    storagePath: string;
+    sha256: string;
+  },
   databaseUrl: string,
 ) {
   // This global gate belongs to the explicitly disposable loopback fixture.
@@ -240,6 +310,7 @@ export async function checkOwnerPreviewStack(
   const previewBucket = server.storage.from("v2-previews");
   const currentUploads: { mediaId: string; path: string }[] = [];
   const wholeObservation = randomUUID();
+  const historyObservation = randomUUID();
   const closed = await admin.query(
     "update private.native_media_admission set mode='preview_only' where mode='accept_original'",
   );
@@ -612,12 +683,14 @@ export async function checkOwnerPreviewStack(
       await setup.query("begin; set local session_replication_role='replica'");
       await setup.query(
         `insert into public.observations(id,observer_id,owner_id,creator_participant_id,survey_id,client_sync_id,notes)
-         values ($1,$2,$2,$3,$4,$5,'whole preview retained')`,
+         values ($1,$2,$2,$3,$4,$5,'whole preview retained'), ($6,$2,$2,$3,$4,$7,'attachment history retained')`,
         [
           wholeObservation,
           f.actors.creator.id,
           f.actors.creator.participant,
           f.survey,
+          randomUUID(),
+          historyObservation,
           randomUUID(),
         ],
       );
@@ -625,10 +698,15 @@ export async function checkOwnerPreviewStack(
     } finally {
       setup.release(true);
     }
-    for (const sourceMime of ["image/png", "video/mp4"]) {
+    let historyTarget: { mediaId: string; path: string } | undefined;
+    for (const [observationId, sourceMime] of [
+      [wholeObservation, "image/png"],
+      [wholeObservation, "video/mp4"],
+      [historyObservation, "image/png"],
+    ]) {
       const next = {
         ...intent,
-        observationId: wholeObservation,
+        observationId,
         mediaId: randomUUID(),
         operationId: randomUUID(),
         sourceId: randomUUID(),
@@ -637,12 +715,14 @@ export async function checkOwnerPreviewStack(
         size: frame.length,
         sha256: createHash("sha256").update(frame).digest("hex"),
       };
-      currentUploads.push({
+      const target = {
         mediaId: next.mediaId,
         path: next.mediaId + "/" + next.operationId + ".webp",
-      });
+      };
+      currentUploads.push(target);
+      if (observationId === historyObservation) historyTarget = target;
       const response = await POST(
-        new Request("http://localhost/api/media/owner-preview?observation=" + wholeObservation, {
+        new Request("http://localhost/api/media/owner-preview?observation=" + observationId, {
           method: "POST",
           headers: {
             ...headers,
@@ -659,8 +739,10 @@ export async function checkOwnerPreviewStack(
       f,
       headers,
       disposalTarget!,
-      original.mediaId,
+      original,
       wholeObservation,
+      historyObservation,
+      historyTarget!,
     );
     expect((await read(headers)).status).toBe(200);
   } finally {

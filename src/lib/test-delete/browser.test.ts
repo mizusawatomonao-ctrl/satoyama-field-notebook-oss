@@ -7,6 +7,7 @@ const context = vi.hoisted(() => ({
   signal: new AbortController().signal,
 }));
 vi.mock("../media/native-v2/browser", () => ({
+  MediaUnavailable: class extends Error {},
   withNativeMediaContext: (
     _namespace: unknown,
     _signal: unknown,
@@ -339,4 +340,30 @@ test("an individually refused job cannot retain private rows when current author
     ),
   ).rejects.toThrow("test_delete_unavailable");
   expect(onJob).not.toHaveBeenCalled();
+});
+
+test("a job omitted by the current jobs stream does not suppress other requests", async () => {
+  const unavailable = { ...target(), status: "needs_check" as const };
+  const other = { ...target(), status: "needs_check" as const };
+  const checkedAt = "2026-12-20T01:00:00Z";
+  transport
+    .mockResolvedValueOnce(Response.json({ status: "unavailable" }))
+    .mockResolvedValueOnce(Response.json({ status: "unavailable" }))
+    .mockResolvedValueOnce(
+      Response.json({
+        status: "listed",
+        items: [],
+        jobs: [
+          { observationId: other.observationId, requestId: other.requestId, status: other.status },
+        ],
+        nextCursor: null,
+        nextJobsCursor: null,
+      }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({ status: "done", requestId: other.requestId, checkedAt }),
+    );
+  expect(await inspectObservationReceipts(namespace, signal(), [unavailable, other])).toEqual([
+    { observationId: other.observationId, requestId: other.requestId, status: "done", checkedAt },
+  ]);
 });

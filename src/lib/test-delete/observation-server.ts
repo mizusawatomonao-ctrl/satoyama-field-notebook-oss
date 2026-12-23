@@ -5,6 +5,7 @@ import {
   TestDeleteListError,
   TestDeleteRejected,
 } from "./server";
+import { DeliveryError } from "../media/delivery/protocol";
 import { createUploadIdentityVerifier } from "../media/native-v2/identity";
 import { createPreviewSeal, manifestDigest } from "./preview-seal";
 import { createPhotoStorage } from "./photo-storage";
@@ -76,6 +77,12 @@ export function createOwnerObservationDeleteServer(
   const verify = createUploadIdentityVerifier(
     env.NEXT_PUBLIC_SUPABASE_URL ?? "",
     env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ?? "",
+    async (url, options) => {
+      const response = await fetch(url, options);
+      if (response.status >= 500 || response.status === 429)
+        throw new Error("cleanup_auth_transport");
+      return response;
+    },
   );
   const seal = createPreviewSeal(env.TEST_DELETE_DATABASE_URL ?? "");
   const ownerSeal = createPreviewSeal(env.TEST_DELETE_DATABASE_URL ?? "", true);
@@ -99,10 +106,11 @@ export function createOwnerObservationDeleteServer(
     const statusVersion = request.headers.get(cleanupStatusVersionHeader);
     const showHistory = statusVersion === "1" || statusVersion === "2";
     if (input.action === "list") {
-      const identity = await verify(request, AbortSignal.timeout(5000)).catch(() => {
+      const identity = await verify(request, AbortSignal.timeout(5000)).catch((error: unknown) => {
+        if (error instanceof DeliveryError) throw error;
         throw new TestDeleteListError("identity");
       });
-      if (identity.anonymous || !identity.authSessionId) throw new TestDeleteListError("identity");
+      if (identity.anonymous || !identity.authSessionId) throw new DeliveryError(403);
       const value = await db.bundleUi(identity, "list", null, null, {
         stream: input.stream ?? "both",
         cursor: input.cursor ?? null,
@@ -192,10 +200,13 @@ export function createOwnerObservationDeleteServer(
     };
     if (input.action === "inspect" || input.action === "preview") {
       const prior = await db.bundleUi(identity, "inspect", input.observationId, input.requestId, {
-        showHistory: input.action === "inspect" && "statusOnly" in input,
+        showHistory: input.action === "preview" || "statusOnly" in input,
         ...protocol,
       });
-      if (input.action === "inspect" && "statusOnly" in input) {
+      if (
+        "statusOnly" in input ||
+        (input.action === "preview" && typeof prior.job_id === "string")
+      ) {
         if (typeof prior.job_id !== "string" || prior.requestId !== input.requestId.toLowerCase())
           return { status: "unavailable" };
         return deleteOutput.parse({
@@ -228,8 +239,12 @@ export function createOwnerObservationDeleteServer(
           input.requestId,
           protocol,
         );
-        if (typeof raced.job_id === "string")
+        if (typeof raced.job_id === "string") {
+          if (input.action === "preview") {
+            return deleteOutput.parse({ status: "needs_check", requestId: raced.requestId });
+          }
           return finish(raced, input.observationId, input.requestId);
+        }
         // The second inspect revalidates current Auth/binding. A target that
         // cannot be positively validated stays held without clearing unrelated
         // owner-authorized candidates. This is never a non-admission proof.

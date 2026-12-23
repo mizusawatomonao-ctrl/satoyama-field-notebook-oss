@@ -22,6 +22,8 @@ type Target = {
   timeZone: string;
   mediaId?: string;
   onDisposed?: () => void;
+  onCandidateChanged?: () => void;
+  embedded?: boolean;
 };
 type Preview = Extract<DeleteOutput, { status: "preview" }>;
 type State =
@@ -63,6 +65,8 @@ function DeletePanel({
   timeZone,
   mediaId,
   onDisposed,
+  onCandidateChanged,
+  embedded,
 }: Target & { namespace: ActiveNamespace }) {
   const [state, setState] = useState<State>({ kind: "ready" });
   const [busy, setBusy] = useState(false);
@@ -148,7 +152,8 @@ function DeletePanel({
       });
       if (current()) {
         setCandidate(result.status === "candidate" ? result.marked : null);
-        if (result.status !== "candidate") setStopAvailable(false);
+        if (result.status === "candidate") onCandidateChanged?.();
+        else setStopAvailable(false);
       }
     } catch {
       if (current()) {
@@ -184,18 +189,15 @@ function DeletePanel({
       const stored = readObservationReceipts(namespace).find(
         (r) => r.observationId === observationId && r.mediaId === mediaId,
       );
-      // Another tab can submit between this tab's preview and confirmation.
       submitted = stored ?? submitted;
-      if (submitted) {
+      if (state.kind === "pending" && submitted) {
         const result = await observationDeleteCall(namespace, signal, {
           action: "inspect",
           ...submitted,
         });
         if (!current()) return;
-        if (result.status !== "not_registered" || state.kind === "pending") {
-          showStatus(result, submitted);
-          return;
-        }
+        showStatus(result, submitted);
+        return;
       }
       const receipt = submitted ??
         receiptToReuse.current ?? {
@@ -295,9 +297,15 @@ function DeletePanel({
             {candidate ? (
               <p role="status">整理候補に指定済みです。解除しても受付済みの削除依頼は続きます。</p>
             ) : null}
-            <Link href="/my/test-records" className="block text-accent underline">
-              観察記録の整理を開く
-            </Link>
+            {!embedded ? (
+              <Link
+                href="/my/test-records"
+                prefetch={false}
+                className="block text-accent underline"
+              >
+                観察記録の整理を開く
+              </Link>
+            ) : null}
           </div>
         ) : null}
         <p role="status" aria-live="polite">
@@ -393,7 +401,7 @@ function DeletePanel({
             </div>
           </div>
         ) : state.kind === "done" ? (
-          !mediaId ? (
+          !mediaId && !embedded ? (
             <Link href={`/surveys/${surveyId}`} prefetch={false} className={secondaryButtonClass}>
               調査一覧に戻る
             </Link>
@@ -409,7 +417,9 @@ function DeletePanel({
               ? "削除の状態を照合"
               : mediaId
                 ? "この添付を削除"
-                : "この観察を削除"}
+                : embedded
+                  ? "削除内容を確認"
+                  : "この観察を削除"}
           </button>
         )}
         {(stopAvailable || migrated) &&

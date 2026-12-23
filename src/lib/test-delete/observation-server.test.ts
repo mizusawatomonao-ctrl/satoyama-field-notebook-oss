@@ -225,12 +225,18 @@ test("unconfirmed admission returns no request ID to the list", async () => {
   });
   expect(mocks.lease).not.toHaveBeenCalled();
 });
-test("late admission during preview recovers and never admits twice", async () => {
+test("late admission during preview is read-only and leaves the same request available for inspect", async () => {
   mocks.ui.mockResolvedValueOnce({ state: "not_found" }).mockImplementationOnce(async () => {
     registered = true;
     throw new TestDeleteRejected();
   });
-  expect(await run()(request, { action: "preview", ...target })).toEqual({
+  const server = run();
+  expect(await server(request, { action: "preview", ...target })).toEqual({
+    status: "needs_check",
+    requestId: target.requestId,
+  });
+  expect(mocks.lease).not.toHaveBeenCalled();
+  expect(await server(request, { action: "inspect", ...target })).toEqual({
     ...done,
     requestId: target.requestId,
   });
@@ -406,4 +412,16 @@ test("read-only recovery requires the exact request and neither revalidates prev
   ).toEqual({ status: "unavailable" });
   expect(mocks.ui.mock.calls.map((call) => call[1])).toEqual(["inspect", "inspect"]);
   expect(mocks.lease).not.toHaveBeenCalled();
+});
+
+test("preview of an already accepted observation only reports the existing request", async () => {
+  registered = true;
+  expect(await run()(request, { action: "preview", ...target })).toEqual({
+    status: "needs_check",
+    requestId: target.requestId,
+  });
+  expect(mocks.ui.mock.calls.map((call) => call[1])).toEqual(["inspect"]);
+  expect(mocks.lease).not.toHaveBeenCalled();
+  expect(mocks.mediaStep).not.toHaveBeenCalled();
+  expect(mocks.removeDisposal).not.toHaveBeenCalled();
 });
